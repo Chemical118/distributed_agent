@@ -1,0 +1,134 @@
+"""CLI shared between the upstream application and a lightweight standalone host."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+from .policy import checked_root, encode, inside, profile
+from .queue import Queue, initialize
+from .start import seed
+
+
+def configure(parser):
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=Path.cwd(),
+        help="private .../research/ag2_output_discover_dist directory",
+    )
+    commands = parser.add_subparsers(dest="operation", required=True)
+    commands.add_parser("profile", help="show role and budget defaults without starting work")
+    init = commands.add_parser("init", help="initialize private storage only")
+    init.add_argument("--revision", help="full fork commit, default current checkout HEAD")
+    commands.add_parser("seed", help="enqueue the initial portfolio once")
+    commands.add_parser("status", help="show jobs and outstanding attempt receipts")
+    commands.add_parser("assets", help="show input availability, never credential values")
+    commands.add_parser("credits", help="show recorded Colab budget, no network access")
+    commands.add_parser("import-cache").add_argument("key")
+    commands.add_parser("add", help="read a JSON array under root").add_argument("file")
+    claim = commands.add_parser("claim", help="reserve ready jobs and print native spawn packets")
+    claim.add_argument("--count", type=int, default=1)
+    claim.add_argument("--id")
+    bind = commands.add_parser("bind", help="link an attempt to its native agent ID")
+    bind.add_argument("ticket")
+    bind.add_argument("agent")
+    commands.add_parser("complete", help="check and ingest a worker result").add_argument("ticket")
+    fail = commands.add_parser(
+        "fail", help="close a stopped attempt and route fallback when appropriate"
+    )
+    fail.add_argument("ticket")
+    fail.add_argument(
+        "cause", choices=["refused", "failed", "invalid", "interrupted", "timeout", "blocked"]
+    )
+    fail.add_argument("detail")
+    commands.add_parser("report", help="write the next due progress report").add_argument(
+        "--now", action="store_true"
+    )
+    commands.add_parser("find", help="search completed records").add_argument("text")
+    freeze = commands.add_parser("snapshot", help="audit and freeze the completed corpus")
+    freeze.add_argument("label")
+    freeze.add_argument("--parquet", action="store_true")
+    parser.set_defaults(func=run)
+
+
+def _dispatch(args):
+    op = args.operation
+    if op == "profile":
+        return profile()
+    root = checked_root(args.root)
+    if op == "init":
+        revision = (
+            args.revision
+            or subprocess.check_output(
+                ["git", "-C", str(Path(__file__).parent), "rev-parse", "HEAD"], text=True
+            ).strip()
+        )
+        if len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
+            raise ValueError("specify a full commit SHA with --revision")
+        return initialize(root, revision)
+    if op == "assets":
+        from .assets import asset_status
+
+        return asset_status(root)
+    if op == "import-cache":
+        from .assets import import_cached
+
+        return {"path": str(import_cached(root, args.key))}
+    if op == "credits":
+        from .resources import status
+
+        return status(root)
+    queue = Queue(root)
+    if op == "seed":
+        return seed(queue)
+    if op == "add":
+        return queue.add(json.loads(inside(root, args.file).read_text()))
+    if op == "claim":
+        return queue.claim(args.count, args.id)
+    if op == "bind":
+        return queue.bind(args.ticket, args.agent)
+    if op == "complete":
+        return queue.complete(args.ticket)
+    if op == "fail":
+        return queue.fail(args.ticket, args.cause, args.detail)
+    if op == "status":
+        return queue.status()
+    if op == "report":
+        return queue.report(args.now)
+    if op == "find":
+        return queue.lookup(args.text)
+    if op == "snapshot":
+        from .corpus import snapshot
+
+        return snapshot(queue, args.label, args.parquet)
+    raise ValueError("unknown operation")
+
+
+def run(args, _parser):
+    previous = os.umask(0o077)
+    try:
+        print(encode(_dispatch(args)))
+        return 0
+    except (
+        OSError,
+        ValueError,
+        sqlite3.Error,
+        subprocess.CalledProcessError,
+        ImportError,
+    ) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    finally:
+        os.umask(previous)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="ag2-research")
+    configure(parser)
+    return run(parser.parse_args(argv), parser)

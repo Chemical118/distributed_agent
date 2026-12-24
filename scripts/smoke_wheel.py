@@ -8,7 +8,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
 
@@ -53,6 +52,9 @@ def main() -> int:
                 "from importlib.resources import files",
                 "from pathlib import Path",
                 "import distributed_agents, dotenv, jsonschema",
+                "from ag2_research.policy import profile",
+                "assert files('ag2_research').joinpath('session.md').is_file()",
+                "assert profile()['parallel_limit'] == 12",
                 "package_path = Path(distributed_agents.__file__).resolve()",
                 "assert package_path.is_relative_to(Path.cwd() / 'venv')",
                 "assert distributed_agents.__version__ == '0.0.0'",
@@ -78,6 +80,7 @@ def main() -> int:
         _run([str(python), "-c", smoke], cwd=tmp_path, env=env)
         _run([str(python), "-m", "distributed_agents", "--version"], cwd=tmp_path, env=env)
         _run([str(python), "-m", "distributed_agents", "--help"], cwd=tmp_path, env=env)
+        _run([str(python), "-m", "distributed_agents", "ag2", "--help"], cwd=tmp_path, env=env)
     return 0
 
 

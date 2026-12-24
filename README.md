@@ -2,6 +2,10 @@
 
 DistributedAgents is a framework for scaling biological interpretation across large perturbation screens. Applied to a whole-brain in vivo CRISPR Perturb-seq atlas, the pipeline assigns independent AI agents to individual perturbations, integrates cell-type-resolved expression data with literature databases, and creates narrative and structured reports for each perturbation. The framework synthesizes across reports to recover known biology, predict held-out responses, identify relationships between perturbations, and prioritize hypotheses for follow-up. This repository provides the agent runtime, corpus tooling, and notebooks used for the manuscript’s analyses, figures, and supplementary tables.
 
+## AG2 extension in this fork
+
+See [Distributed AG2 research](AG2.md) for the local Codex coordinator, evidence checks, resumable SQLite queue and separate project budget. Run `distributed_agents ag2 --help` to inspect the commands. The following sections describe the original Perturb-seq workflow.
+
 ## Use the hosted service
 
 Browse the corpus on the [Distributed Agents hosted site](https://sites-publish-check-20261021.as-alexander-sun.chatgpt.site).

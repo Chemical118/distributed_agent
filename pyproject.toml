@@ -43,6 +43,7 @@ manuscript = [
 ]
 
 [project.scripts]
+ag2-research = "ag2_research.cli:main"
 distributed_agents = "distributed_agents.cli:main"
 
 [build-system]
@@ -51,13 +52,14 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["distributed_agents*", "manuscript_figures*"]
+include = ["distributed_agents*", "manuscript_figures*", "ag2_research*"]
 exclude = [
     "distributed_agents.skills.gene-annotation-skill*",
     "distributed_agents.corpus.releases*",
 ]
 
 [tool.setuptools.package-data]
+ag2_research = ["session.md"]
 manuscript_figures = ["style.mplstyle"]
 distributed_agents = [
     "corpus/README.md",

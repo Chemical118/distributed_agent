@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 
+from ag2_research.cli import configure as configure_ag2
+
 from .. import __version__
 from . import build, chat, corpus, query
 
@@ -21,6 +23,7 @@ def build_parser() -> argparse.ArgumentParser:
         version=f"%(prog)s {__version__}",
     )
     subcommands = parser.add_subparsers(dest="command", required=True)
+    configure_ag2(subcommands.add_parser("ag2", help="Coordinate independent AG2 work in Codex."))
     build.add_parser(subcommands)
     query.add_parser(subcommands)
     chat.add_parser(subcommands)

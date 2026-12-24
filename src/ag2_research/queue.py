@@ -1,0 +1,426 @@
+"""Durable native-agent handoffs. No implicit retry, hidden model call or job stealing."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import secrets
+import sqlite3
+import time
+from collections import Counter
+from contextlib import contextmanager
+from importlib.resources import files
+from pathlib import Path
+
+from .evidence import validate_candidate
+from .policy import (
+    HEAD_SET,
+    LIMIT,
+    POOL,
+    REPORT_HOURS,
+    ROLES,
+    SUBDIRS,
+    checked_root,
+    digest,
+    encode,
+    identity,
+    inside,
+    packet,
+    profile,
+)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tasks(
+ id TEXT PRIMARY KEY, spec TEXT NOT NULL, state TEXT NOT NULL,
+ created INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+ result TEXT, report TEXT, report_hash TEXT, candidate TEXT UNIQUE, score REAL, eligible INTEGER
+);
+CREATE TABLE IF NOT EXISTS attempts(
+ ticket TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id),
+ number INTEGER NOT NULL, agent TEXT UNIQUE, model TEXT, effort TEXT,
+ started INTEGER NOT NULL, ended INTEGER, outcome TEXT, detail TEXT,
+ UNIQUE(task,number)
+);
+CREATE INDEX IF NOT EXISTS by_state ON tasks(state);
+"""
+RETRYABLE = {"refused", "failed", "invalid", "interrupted", "timeout"}
+
+
+def _text(value, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"nonempty {label} required")
+    return value.strip()
+
+
+def _path(root: Path) -> Path:
+    name = "database/jobs.sqlite3"
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        path = inside(root, name + suffix)
+        if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
+            raise ValueError("unsafe database link")
+    return root / name
+
+
+def _now():
+    return int(time.time())
+
+
+def _meta(db, key: str):
+    row = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    if not row:
+        raise ValueError(f"missing metadata: {key}")
+    return row[0]
+
+
+def _input(root: Path, relative: str) -> Path:
+    path = inside(root, relative)
+    if not Path(relative).parts or Path(relative).parts[0] not in {
+        "literature",
+        "data",
+        "experiments",
+        "reviews",
+        "findings",
+        "hypotheses",
+    }:
+        raise ValueError("input must be a staged research artifact")
+    if not path.is_file():
+        raise ValueError(f"missing input {relative}")
+    return path
+
+
+def _normalize(root: Path, spec: dict) -> dict:
+    if not isinstance(spec, dict) or spec.keys() - {
+        "id",
+        "role",
+        "heads",
+        "question",
+        "after",
+        "inputs",
+    }:
+        raise ValueError("invalid job fields")
+    job = identity(spec.get("id"))
+    role = _text(spec.get("role"), "role")
+    if role not in ROLES:
+        raise ValueError("unknown role")
+    heads, after, inputs = (spec.get(name, []) for name in ("heads", "after", "inputs"))
+    for values in (heads, after, inputs):
+        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            raise ValueError("heads, after, inputs must be string lists")
+        if len(set(values)) != len(values):
+            raise ValueError("duplicate list entry")
+    if not heads or set(heads) - HEAD_SET:
+        raise ValueError("unrecognized or missing output head")
+    return dict(
+        id=job,
+        role=role,
+        question=_text(spec.get("question"), "question"),
+        heads=sorted(heads),
+        after=sorted(identity(x) for x in after),
+        inputs={p: digest(_input(root, p)) for p in inputs},
+    )
+
+
+def initialize(root: Path, revision: str) -> dict:
+    root = checked_root(root)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for name in SUBDIRS:
+        (root / name).mkdir(mode=0o700, exist_ok=True)
+    guide = inside(root, "AGENTS.md")
+    template = files("ag2_research").joinpath("session.md").read_bytes()
+    if guide.exists() and guide.read_bytes() != template:
+        raise ValueError("local project instructions differ; preserving them")
+    if not guide.exists():
+        with guide.open("xb") as out:
+            out.write(template)
+    cfg = inside(root, "config/profile.json")
+    if cfg.exists() and json.loads(cfg.read_text()) != profile():
+        raise ValueError("project profile has changed; refusing silent migration")
+    if not cfg.exists():
+        with cfg.open("x") as handle:
+            handle.write(json.dumps(profile(), ensure_ascii=False, indent=2) + "\n")
+    db = sqlite3.connect(_path(root), timeout=15)
+    try:
+        db.executescript(SCHEMA)
+        with db:
+            for key, value in {
+                "revision": revision,
+                "profile": digest(cfg),
+                "created": str(_now()),
+            }.items():
+                db.execute("INSERT OR IGNORE INTO meta VALUES(?,?)", (key, value))
+                if key != "created" and _meta(db, key) != value:
+                    raise ValueError(f"project {key} mismatch")
+    finally:
+        db.close()
+    return {"root": str(root), "revision": revision}
+
+
+class Queue:
+    def __init__(self, root: Path):
+        self.root = checked_root(root)
+        self.path = _path(self.root)
+        if not self.path.is_file():
+            raise ValueError("initialize the project first")
+
+    @contextmanager
+    def _transaction(self, write=False):
+        db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=30)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            if _meta(db, "profile") != digest(inside(self.root, "config/profile.json")):
+                raise ValueError("profile checksum mismatch")
+            yield db
+            db.commit()
+        finally:
+            db.close()
+
+    def add(self, specs: list[dict]) -> dict:
+        if not isinstance(specs, list) or not specs:
+            raise ValueError("expected a nonempty JSON array of tasks in prerequisite order")
+        jobs = [_normalize(self.root, spec) for spec in specs]
+        added = []
+        with self._transaction(write=True) as db:
+            for job in jobs:
+                old = db.execute("SELECT spec FROM tasks WHERE id=?", (job["id"],)).fetchone()
+                if old:
+                    if old[0] != encode(job):
+                        raise ValueError(f"task ID reused with changed input: {job['id']}")
+                    continue
+                for dep in job["after"]:
+                    if not db.execute("SELECT 1 FROM tasks WHERE id=?", (dep,)).fetchone():
+                        raise ValueError(f"unknown or forward dependency: {dep}")
+                db.execute(
+                    "INSERT INTO tasks(id,spec,state,created) VALUES(?,?,'queued',?)",
+                    (job["id"], encode(job), _now()),
+                )
+                added.append(job["id"])
+        return {"added": added, "total_submitted": len(jobs)}
+
+    def claim(self, count=1, job_id=None) -> list[dict]:
+        if count < 1 or count > LIMIT:
+            raise ValueError(f"select 1..{LIMIT} assignments")
+        result = []
+        with self._transaction(write=True) as db:
+            rows = db.execute(
+                "SELECT id,spec,state,attempts FROM tasks ORDER BY attempts DESC,rowid"
+            ).fetchall()
+            completed = {r["id"] for r in rows if r["state"] in {"done", "negative"}}
+            active = Counter(
+                ROLES[json.loads(r["spec"])["role"]][0] for r in rows if r["state"] == "active"
+            )
+            for row in rows:
+                if sum(active.values()) >= LIMIT or len(result) >= count:
+                    break
+                if row["state"] != "queued" or job_id and job_id != row["id"]:
+                    continue
+                spec = json.loads(row["spec"])
+                role, job = spec["role"], spec["id"]
+                pool = ROLES[role][0]
+                if active[pool] >= POOL[pool] or not set(spec["after"]) <= completed:
+                    continue
+                files = []
+                for relative, hashed in spec["inputs"].items():
+                    file = _input(self.root, relative)
+                    if digest(file) != hashed:
+                        raise ValueError(f"staged input changed: {relative}")
+                    files.append(file)
+                for dep in spec["after"]:
+                    old = db.execute("SELECT * FROM tasks WHERE id=?", (dep,)).fetchone()
+                    parent = inside(self.root, f"experiments/{dep}/{old['attempts']}/report.md")
+                    if digest(parent) != old["report_hash"]:
+                        raise ValueError(f"dependency changed: {dep}")
+                    files.append(parent)
+                number = row["attempts"] + 1
+                folder = inside(self.root, f"experiments/{job}/{number}")
+                folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if any(folder.iterdir()):
+                    raise ValueError(f"refusing to overwrite nonempty {folder}")
+                ticket = secrets.token_hex(16)
+                assignment = packet(spec, folder, number, files)
+                db.execute("UPDATE tasks SET state='active', attempts=? WHERE id=?", (number, job))
+                db.execute(
+                    "INSERT INTO attempts(ticket,task,number,model,effort,started) VALUES(?,?,?,?,?,?)",
+                    (
+                        ticket,
+                        job,
+                        number,
+                        assignment["model"],
+                        assignment["reasoning_effort"],
+                        _now(),
+                    ),
+                )
+                result.append(dict(id=job, ticket=ticket, directory=str(folder), spawn=assignment))
+                active[pool] += 1
+        return result
+
+    @staticmethod
+    def _active(db, ticket):
+        row = db.execute(
+            "SELECT * FROM attempts WHERE ticket=? AND ended IS NULL", (ticket,)
+        ).fetchone()
+        if not row:
+            raise ValueError("unknown or closed attempt")
+        return row
+
+    def bind(self, ticket, agent):
+        with self._transaction(write=True) as db:
+            row = self._active(db, ticket)
+            if row["agent"] and row["agent"] != agent:
+                raise ValueError("agent already bound")
+            db.execute("UPDATE attempts SET agent=? WHERE ticket=?", (identity(agent), ticket))
+        return {"id": row["task"], "agent": agent}
+
+    def fail(self, ticket: str, cause: str, detail: str):
+        if cause not in RETRYABLE | {"blocked"}:
+            raise ValueError("unknown failure category")
+        detail = _text(detail, "failure without credentials")
+        with self._transaction(write=True) as db:
+            row = self._active(db, ticket)
+            state = (
+                "blocked" if cause == "blocked" else ("queued" if row["number"] == 1 else "failed")
+            )
+            db.execute(
+                "UPDATE attempts SET ended=?,outcome=?,detail=? WHERE ticket=?",
+                (_now(), cause, detail, ticket),
+            )
+            db.execute("UPDATE tasks SET state=? WHERE id=?", (state, row["task"]))
+        return {"id": row["task"], "state": state}
+
+    def complete(self, ticket: str):
+        with self._transaction() as db:
+            row = self._active(db, ticket)
+        if not row["agent"]:
+            raise ValueError("record the actual agent ID first")
+        job = row["task"]
+        relative = f"experiments/{job}/{row['number']}/"
+        report = inside(self.root, relative + "report.md")
+        raw = inside(self.root, relative + "result.json")
+        if not all(p.is_file() and p.stat().st_size <= 4_194_304 for p in (report, raw)):
+            raise ValueError("expected report.md and result.json, max 4 MiB each")
+        report_bytes = report.read_bytes()
+        _text(report_bytes.decode(), "report")
+        data = json.loads(raw.read_text())
+        if type(data) is not dict:
+            raise ValueError("result must be an object")
+        disposition = data.get("disposition")
+        _text(data.get("summary"), "summary")
+        sources = data.get("sources")
+        if (
+            not isinstance(sources, list)
+            or (disposition != "blocked" and not sources)
+            or any(not isinstance(s, str) or not s.strip() for s in sources)
+        ):
+            raise ValueError("source locators are required except for blocked work")
+        if disposition not in ("candidate", "report", "negative", "blocked"):
+            raise ValueError("unknown disposition")
+        if ("candidate" in data) != (disposition == "candidate"):
+            raise ValueError("candidate payload must match disposition")
+        state = {"blocked": "blocked", "negative": "negative"}.get(disposition, "done")
+        grade, label = {}, None
+        if disposition == "candidate":
+            grade = validate_candidate(data["candidate"], self.root)
+            label = data["candidate"]["id"]
+        with self._transaction(write=True) as db:
+            self._active(db, ticket)
+            if grade.get("eligible"):
+                # A separate verifier must have returned the actual review, not just a citation.
+                record = data["candidate"]
+                ref = record["checks"]["independent_review"]
+                review = next(e for e in record["evidence"] if e["id"] == ref)
+                verified = db.execute(
+                    """SELECT 1 FROM tasks t JOIN attempts a ON t.id=a.task
+                    WHERE t.state='done' AND a.outcome='report' AND a.agent<>?
+                    AND json_extract(t.spec,'$.role')='verification' AND t.report_hash=?
+                    AND json_extract(t.result,'$.verified_candidate_id')=?""",
+                    (row["agent"], review["sha256"].lower(), label),
+                ).fetchone()
+                if not verified:
+                    raise ValueError("need an independent verification report on record")
+            db.execute(
+                """UPDATE tasks SET state=?, result=?,report=?,report_hash=?,candidate=?,score=?,eligible=?
+                       WHERE id=?""",
+                (
+                    state,
+                    encode(data),
+                    report_bytes.decode(),
+                    hashlib.sha256(report_bytes).hexdigest(),
+                    label,
+                    grade.get("score"),
+                    grade.get("eligible"),
+                    job,
+                ),
+            )
+            db.execute(
+                "UPDATE attempts SET ended=?,outcome=? WHERE ticket=?",
+                (_now(), disposition, ticket),
+            )
+        return {"id": job, "state": state, "evaluation": grade}
+
+    def status(self) -> dict:
+        with self._transaction() as db:
+            jobs = [
+                dict(r)
+                for r in db.execute("""SELECT id, state, attempts, candidate,score,eligible,
+                json_extract(spec,'$.role') role, json_extract(result,'$.summary') summary FROM tasks ORDER BY rowid""")
+            ]
+            history = [dict(r) for r in db.execute("SELECT * FROM attempts ORDER BY rowid")]
+            last = db.execute("SELECT value FROM meta WHERE key='last_report'").fetchone()
+            return {
+                "revision": _meta(db, "revision"),
+                "counts": dict(Counter(j["state"] for j in jobs)),
+                "jobs": jobs,
+                "active": [a for a in history if a["ended"] is None],
+                "failures": [a for a in history if a["outcome"] in RETRYABLE | {"blocked"}],
+                "next_report_utc_epoch": int(last[0] if last else _meta(db, "created"))
+                + REPORT_HOURS * 3600,
+            }
+
+    def report(self, force=False) -> dict:
+        snapshot = self.status()
+        now = _now()
+        if not force and now < snapshot["next_report_utc_epoch"]:
+            return {"due": False, "next_report_utc_epoch": snapshot["next_report_utc_epoch"]}
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
+        target = inside(self.root, f"reports/{stamp}.md")
+        lines = [
+            f"# AG2 분산 연구 · {stamp}",
+            "",
+            f"기준 커밋 `{snapshot['revision']}`",
+            "",
+            f"작업 상태 `{encode(snapshot['counts'])}`",
+            "",
+        ]
+        for job in snapshot["jobs"]:
+            lines.append(f"- {job['id']} ({job['state']}) {job['summary'] or ''}")
+        lines.extend(["", "## 중단 및 대체 호출", ""])
+        for attempt in snapshot["failures"]:
+            lines.append(
+                f"- {attempt['task']} · {attempt['model']} · {attempt['outcome']} · {attempt['detail'] or ''}"
+            )
+        with self._transaction(write=True) as db:
+            with target.open("x") as out:
+                out.write("\n".join(lines) + "\n")
+            db.execute("INSERT OR REPLACE INTO meta VALUES('last_report',?)", (str(now),))
+        return {"path": str(target)}
+
+    def records(self) -> list[dict]:
+        with self._transaction() as db:
+            return [dict(r) for r in db.execute("SELECT * FROM tasks ORDER BY id")]
+
+    def lookup(self, text: str, limit: int = 12) -> list[dict]:
+        """Local search only. Prior work is explicitly staged after hypotheses are frozen."""
+        if not 1 <= limit <= 100:
+            raise ValueError("expected a limit from 1 to 100")
+        with self._transaction() as db:
+            rows = db.execute(
+                """SELECT id, candidate, score, eligible,
+                json_extract(result,'$.summary') summary, json_extract(result,'$.sources') sources,
+                json_extract(spec,'$.heads') heads, attempts FROM tasks
+                WHERE state IN ('done','negative') AND instr(lower(report||spec||result),lower(?))>0
+                ORDER BY eligible DESC, score DESC, id LIMIT ?""",
+                (text, limit),
+            )
+            return [dict(r) for r in rows]

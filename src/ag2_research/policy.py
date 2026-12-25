@@ -13,8 +13,13 @@ MAIN = {"model": ASTRA, "reasoning_effort": "max"}
 FABLE = "anthropic/claude-fable-5-2"
 OPUS = "anthropic/claude-opus-5-6"
 SONNET = "anthropic/claude-sonnet-5-6"
-# Only the original role selects a fallback. Never recurse on its model.
-FALLBACK = {FABLE: (ASTRA, "xhigh"), OPUS: (FABLE, "high"), SONNET: (FABLE, "medium")}
+SONNET_55 = "anthropic/claude-sonnet-5-5"
+# Use the original role's finite route, never a substitute's primary route.
+ROUTES = {
+    SONNET: ((SONNET, "xhigh"), (SONNET_55, "xhigh"), (FABLE, "medium")),
+    OPUS: ((OPUS, "xhigh"), (FABLE, "high")),
+    FABLE: ((FABLE, "xhigh"), (ASTRA, "xhigh")),
+}
 POOL = {"survey": 5, "analysis": 5, "discovery": 3, "review": 3}
 LIMIT = sum(POOL.values())
 REPORT_HOURS = 12
@@ -131,18 +136,29 @@ def digest(path: Path) -> str:
 
 
 def route(role: str, attempt: int) -> dict:
-    model = ROLES[role][1]
-    if attempt == 1:
-        return {"model": model, "reasoning_effort": "xhigh"}
-    if attempt == 2:
-        fallback, effort = FALLBACK[model]
-        return {"model": fallback, "reasoning_effort": effort}
-    raise ValueError("two starts maximum per work item")
+    choices = ROUTES[ROLES[role][1]]
+    if not 1 <= attempt <= len(choices):
+        raise ValueError(f"no attempt {attempt} for {role}")
+    model, effort = choices[attempt - 1]
+    return {"model": model, "reasoning_effort": effort}
+
+
+def has_next(role: str, attempt: int, model: str, effort: str) -> bool:
+    # A v2 Sonnet task already on Fable medium at attempt two stays terminal.
+    choices = ROUTES[ROLES[role][1]]
+    return 1 <= attempt < len(choices) and choices[attempt - 1] == (model, effort)
+
+
+def _role_profile(role: str) -> dict:
+    result = {"pool": ROLES[role][0], "primary": route(role, 1), "fallback": route(role, 2)}
+    if len(ROUTES[ROLES[role][1]]) == 3:
+        result["second_fallback"] = route(role, 3)
+    return result
 
 
 def profile() -> dict:
     return {
-        "schema": 2,
+        "schema": 3,
         "main": MAIN,
         "parallel_limit": LIMIT,
         "pools": POOL,
@@ -151,10 +167,7 @@ def profile() -> dict:
         "heads": HEADS,
         "paper_only": ["BULK_GENE_EXPRESSION"],
         "priority_percent": {"discovery": 50, "atlas": 25, "explanation": 15, "model": 10},
-        "roles": {
-            r: {"pool": v[0], "primary": route(r, 1), "fallback": route(r, 2)}
-            for r, v in ROLES.items()
-        },
+        "roles": {role: _role_profile(role) for role in ROLES},
     }
 
 

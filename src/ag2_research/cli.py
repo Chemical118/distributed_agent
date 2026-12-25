@@ -26,9 +26,9 @@ def configure(parser):
     commands.add_parser("profile", help="show role and budget defaults without starting work")
     init = commands.add_parser("init", help="initialize private storage only")
     init.add_argument("--revision", help="full fork commit, default current checkout HEAD")
-    commands.add_parser(
-        "upgrade-policy", help="upgrade a stopped v1 project to this checkout"
-    ).add_argument("--from-revision", required=True)
+    upgrade = commands.add_parser("upgrade-policy", help="upgrade the pinned role policy")
+    upgrade.add_argument("--from-revision", required=True)
+    upgrade.add_argument("--live", action="store_true", help="v2 to v3 routing-only transition")
     commands.add_parser("seed", help="enqueue the initial portfolio once")
     commands.add_parser("status", help="show jobs and outstanding attempt receipts")
     commands.add_parser("assets", help="show input availability, never credential values")
@@ -78,7 +78,7 @@ def _dispatch(args):
     if op == "upgrade-policy":
         from .upgrade import upgrade_checkout
 
-        return upgrade_checkout(root, args.from_revision)
+        return upgrade_checkout(root, args.from_revision, live=args.live)
     if op == "assets":
         from .assets import asset_status
 

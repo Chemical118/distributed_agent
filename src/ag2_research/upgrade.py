@@ -1,4 +1,4 @@
-"""Explicit, offline transition from the original 12-slot policy to v2."""
+"""Explicit policy updates. Only the v2 to v3 routing change may run online."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from contextlib import closing
 from importlib.resources import files
 from pathlib import Path
 
-from .policy import checked_root, digest, inside, profile
+from .policy import FABLE, SONNET, checked_root, digest, inside, profile
 from .queue import _meta, _path
 
 
@@ -37,7 +37,17 @@ def _snapshot(db_path: Path, checkpoint: Path) -> None:
             raise ValueError("queue backup failed integrity check")
 
 
-def upgrade(root: Path, old: str, new: str, prior_guide: bytes) -> dict:
+def _v2_profile() -> dict:
+    previous = profile()
+    previous["schema"] = 2
+    for entry in previous["roles"].values():
+        if entry["primary"]["model"] == SONNET:
+            entry["fallback"] = {"model": FABLE, "reasoning_effort": "medium"}
+            del entry["second_fallback"]
+    return previous
+
+
+def upgrade(root: Path, old: str, new: str, prior_guide: bytes, *, live: bool = False) -> dict:
     """Change only version metadata and managed files, preserving all attempt receipts."""
     root = checked_root(root)
     if not all(re.fullmatch("[0-9a-f]{40}", r) for r in (old, new)) or old == new:
@@ -55,10 +65,13 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes) -> dict:
         lock_path.open("a") as lock,
         closing(sqlite3.connect(source.as_uri() + "?mode=rw", uri=True, timeout=10)) as db,
     ):
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError("coordinator is still running") from None
+        if not live:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError("coordinator is still running") from None
+        # A live v2 host retains its coordinator lock. All ticket changes and
+        # migrations serialize on the SQLite write transaction below.
         db.execute("BEGIN IMMEDIATE")
         current = _meta(db, "revision")
         if (
@@ -70,7 +83,7 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes) -> dict:
             return {"revision": new, "changed": False}
         if current != old:
             raise ValueError("source revision mismatch")
-        if (
+        if not live and (
             db.execute("SELECT 1 FROM attempts WHERE ended IS NULL").fetchone()
             or db.execute("SELECT 1 FROM tasks WHERE state='active'").fetchone()
         ):
@@ -87,9 +100,13 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes) -> dict:
                 raise ValueError("incomplete prior checkpoint")
         else:
             original = cfg.read_bytes()
+        prior = json.loads(original)
+        if live and prior != _v2_profile():
+            raise ValueError("live migration requires the unchanged v2 routing profile")
+        version = prior.get("schema")
         if (
             _meta(db, "profile") != hashlib.sha256(original).hexdigest()
-            or json.loads(original).get("schema") != 1
+            or version not in (1, 2)
             or cfg.read_bytes() not in (original, data)
             or guide.read_bytes() not in (prior_guide, instructions)
         ):
@@ -109,8 +126,13 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes) -> dict:
             _replace(cfg, data)
             db.execute("UPDATE meta SET value=? WHERE key='profile'", (digest(cfg),))
             db.execute("UPDATE meta SET value=? WHERE key='revision'", (new,))
-            db.execute("INSERT INTO meta VALUES('v1_revision',?)", (old,))
-            db.execute("INSERT INTO meta VALUES('v1_last_attempt_rowid',?)", (str(last_attempt),))
+            db.executemany(
+                "INSERT INTO meta VALUES(?, ?)",
+                (
+                    (f"v{version}_revision", old),
+                    (f"v{version}_last_attempt_rowid", str(last_attempt)),
+                ),
+            )
             db.commit()
         except BaseException:
             db.rollback()
@@ -125,7 +147,7 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes) -> dict:
     }
 
 
-def upgrade_checkout(root: Path, old: str) -> dict:
+def upgrade_checkout(root: Path, old: str, *, live: bool = False) -> dict:
     if not re.fullmatch("[0-9a-f]{40}", old):
         raise ValueError("use the full original commit SHA")
     repo = Path(__file__).resolve().parents[2]
@@ -137,4 +159,4 @@ def upgrade_checkout(root: Path, old: str) -> dict:
         raise ValueError("commit changes before upgrading a project")
     new = git("rev-parse", "HEAD").decode().strip()
     git("merge-base", "--is-ancestor", old, new)
-    return upgrade(root, old, new, git("show", f"{old}:src/ag2_research/session.md"))
+    return upgrade(root, old, new, git("show", f"{old}:src/ag2_research/session.md"), live=live)

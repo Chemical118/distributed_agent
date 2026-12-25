@@ -16,7 +16,7 @@ Both `start` and `resume` launch Codex. Each requires a clean checkout and the e
 
 Finish or stop the old coordinator before restarting the same command. Restarting creates a fresh conversation over the durable queue. Review outstanding tickets before reassigning work. A changed commit, profile or local instructions will not overwrite prior state. Check changes and retain a separate record of any migration.
 
-### Apply the v2 policy to an existing run
+### Apply the v3 policy to an existing run
 
 Drain active assignments, preserve the checkpoint, and exit the old coordinator after its background work has finished. From a clean source checkout, run the following with the previous pinned revision and the existing coordinator UUID.
 
@@ -25,7 +25,7 @@ PYTHONPATH=src python -B -m ag2_research --root ../research/ag2_output_discover_
 scripts/ag2_session.sh resume "$(git rev-parse HEAD)" "$coordinator_uuid"
 ```
 
-The upgrade takes the coordinator lock and rejects active leases and modified instructions. It backs up the previous profile, instructions and SQLite queue in the private checkpoints directory. Recorded attempts retain their original models. Newly issued attempts follow v2. A repeated upgrade to the same commit is idempotent. The report clock and Colab accounting remain unchanged.
+The offline upgrade takes the coordinator lock and rejects active leases and modified instructions. For a running unmodified v2 project, use `upgrade-policy --from-revision "$previous_commit" --live` while briefly holding new claims. This routing update uses the SQLite write transaction and preserves the current coordinator and active leases. Reload the profile in the same session after the update. It backs up the previous profile, instructions and SQLite queue in the private checkpoints directory. Recorded attempts retain their original models. Newly issued attempts follow v3. Previously dispatched final substitutes stay final. A repeated upgrade to the same commit is idempotent. The report clock and Colab accounting remain unchanged.
 
 ## Operate the queue
 
@@ -57,7 +57,7 @@ Each attempt owns a distinct `experiments/<id>/<attempt>/` directory. Its report
 
 Use `negative` for measured negatives and `blocked` for inaccessible work. A candidate requires a nested, [evidence-backed record](src/ag2_research/evidence.py). See the [offline examples](tests/test_ag2_evidence.py). Only a separately logged verification report with a matching hash and verified_candidate_id can satisfy the final queue review check. File identity is checked mechanically. Scientific validity and cohort independence still require review.
 
-Use `fail TICKET failed REASON` only after confirming the native attempt stopped. On a first retryable failure, Sonnet moves to Fable medium, Opus to Fable high and primary Fable to Astra xhigh. A fallback never chains into another fallback. A second failure remains visible. Access restrictions are recorded as blocked. No lease is silently stolen. To revise an input, create a new task ID and retain the previous outcome. Use `add FILE` to load a topologically ordered JSON array as shown in the session instructions.
+Use `fail TICKET failed REASON` only after confirming the native attempt stopped. For survey, inventory and direction, the order is Sonnet 5.6 xhigh → Sonnet 5.5 xhigh → Fable 5.2 medium. The third attempt is reserved for a retryable failure of Sonnet 5.5. Stop on success. Primary Opus still moves once to Fable high and primary Fable once to Astra xhigh. No route retries a substitute Fable. Access restrictions are recorded as blocked. No lease is silently stolen. To revise an input, create a new task ID and retain the previous outcome. Use `add FILE` to load a topologically ordered JSON array as shown in the session instructions.
 
 ```bash
 python -B -m ag2_research find CAGE

@@ -39,7 +39,11 @@ ROLE_TABLE = {
     "verification": ("review", OPUS),
     "direction": ("review", SONNET),
 }
-FALLBACKS = {FABLE: (ASTRA, "xhigh"), OPUS: (FABLE, "high"), SONNET: (FABLE, "medium")}
+FALLBACKS = {
+    FABLE: (ASTRA, "xhigh"),
+    OPUS: (FABLE, "high"),
+    SONNET: ("anthropic/claude-sonnet-5-5", "xhigh"),
+}
 
 
 def spec(name="a", role="reading", **extra):
@@ -164,11 +168,14 @@ class QueueTests(unittest.TestCase):
                 second = {"model": model, "reasoning_effort": effort}
                 self.assertEqual(route(role, 1), first)
                 self.assertEqual(route(role, 2), second)
-                with self.assertRaises(ValueError):
-                    route(role, 3)
-                self.assertEqual(
-                    config["roles"][role], {"pool": pool, "primary": first, "fallback": second}
-                )
+                expected = {"pool": pool, "primary": first, "fallback": second}
+                if primary == SONNET:
+                    expected["second_fallback"] = {"model": FABLE, "reasoning_effort": "medium"}
+                    self.assertEqual(route(role, 3), expected["second_fallback"])
+                for invalid in (0, 4 if primary == SONNET else 3):
+                    with self.assertRaises(ValueError):
+                        route(role, invalid)
+                self.assertEqual(config["roles"][role], expected)
 
     def test_competing_claims_never_exceed_limit(self):
         surveys = batch("survey", 24)
@@ -294,9 +301,7 @@ class QueueTests(unittest.TestCase):
         ]
         self.assertEqual(self.queue.claim(1, job_id=waiting[0]), [])
         self.finish(parent)
-        self.assertEqual(
-            ids(self.queue.claim(16, job_id="verification-00")), ["verification-00"]
-        )
+        self.assertEqual(ids(self.queue.claim(16, job_id="verification-00")), ["verification-00"])
 
     def test_claim_size_bounds(self):
         self.queue.add(batch("survey", 17))
@@ -343,21 +348,26 @@ class QueueTests(unittest.TestCase):
             {role: (1, "first-" + role, model) for role, (_, model) in ROLE_TABLE.items()},
         )
 
-    def test_no_third_start_after_fallback_failure(self):
+    def test_no_start_after_terminal_fallback(self):
         causes = ("refused", "failed", "invalid", "interrupted", "timeout")
         # One role per first model. Reading and survey exhaust a fallback Fable.
         roles = ("reading", "survey", "hypothesis")
         self.queue.add([spec(f"{role}-{cause}", role) for role in roles for cause in causes])
-        for number in (1, 2):
+        for number in (1, 2, 3):
             claims = self.queue.claim(16)
-            self.assertEqual(len(claims), 15)
+            self.assertEqual(len(claims), 5 if number == 3 else 15)
             for claim in claims:
                 role, cause = claim["id"].split("-")
                 primary = ROLE_TABLE[role][1]
                 expected = (primary, "xhigh") if number == 1 else FALLBACKS[primary]
+                if number == 3:
+                    self.assertEqual(primary, SONNET)
+                    expected = (FABLE, "medium")
                 self.check_receipt(claim, number, *expected)
                 state = self.queue.fail(claim["ticket"], cause, "mock")["state"]
-                self.assertEqual(state, "queued" if number == 1 else "failed")
+                self.assertEqual(
+                    state, "queued" if number < (3 if primary == SONNET else 2) else "failed"
+                )
         self.assertEqual(self.queue.claim(16), [])
         status = self.queue.status()
         self.assertEqual(status["counts"], {"failed": 15})
@@ -367,8 +377,33 @@ class QueueTests(unittest.TestCase):
                 self.assertEqual(self.queue.claim(1, job_id=job["id"]), [])
                 self.assertEqual(
                     [a["model"] for a in status["failures"] if a["task"] == job["id"]],
-                    [primary, FALLBACKS[primary][0]],
+                    [primary, FALLBACKS[primary][0]] + ([FABLE] if primary == SONNET else []),
                 )
+
+    def test_sonnet_third_attempt_only_after_second_fails(self):
+        for role in ["survey", "inventory", "direction"]:
+            self.queue.add([spec(role, role)])
+            (first,) = self.queue.claim()
+            self.queue.fail(first["ticket"], "timeout", "test")
+            (second,) = self.queue.claim()
+            self.check_receipt(second, 2, "anthropic/claude-sonnet-5-5", "xhigh")
+            self.queue.fail(second["ticket"], "failed", "test")
+            (third,) = self.queue.claim()
+            self.check_receipt(third, 3, FABLE, "medium")
+            self.assertEqual(self.finish(third)["state"], "done")
+            self.assertEqual(self.queue.claim(), [])
+        self.assertEqual(self.queue.status()["counts"], {"done": 3})
+
+    def test_blocked_second_sonnet_never_requeues(self):
+        self.queue.add([spec("access", "survey")])
+        (first,) = self.queue.claim()
+        self.queue.fail(first["ticket"], "invalid", "bad result")
+        (second,) = self.queue.claim()
+        self.assertEqual(
+            self.queue.fail(second["ticket"], "blocked", "authorization required")["state"],
+            "blocked",
+        )
+        self.assertEqual(self.queue.claim(), [])
 
     def test_refuse_changed_inputs_and_rollback(self):
         data = self.root / "data" / "source.txt"

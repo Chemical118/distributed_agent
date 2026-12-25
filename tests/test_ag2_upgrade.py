@@ -1,4 +1,4 @@
-"""Offline v1-to-v2 transition, preserving arbitrary past work."""
+"""Offline upgrades and live v2 route changes preserve earlier work."""
 
 import fcntl
 import json
@@ -67,6 +67,10 @@ class UpgradeTests(unittest.TestCase):
         initialize(self.root, NEW)
         (again,) = self.jobs.claim()
         self.assertEqual(again["id"], "retry")
+        self.assertEqual(again["spawn"]["model"], "anthropic/claude-sonnet-5-5")
+        self.assertEqual(again["spawn"]["reasoning_effort"], "xhigh")
+        self.jobs.fail(again["ticket"], "failed", "mock")
+        (again,) = self.jobs.claim()
         self.assertEqual(again["spawn"]["model"], FABLE)
         self.assertEqual(again["spawn"]["reasoning_effort"], "medium")
         self.jobs.fail(again["ticket"], "failed", "mock")
@@ -105,3 +109,40 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(self.guide.read_bytes(), PRIOR)
         self.assertEqual(self.jobs.status(), self.before)
         self.assertTrue(self.migrate()["changed"])
+
+    def test_live_v2_preserves_existing_fable_and_retries_new_sonnet(self):
+        previous = profile()
+        previous["schema"] = 2
+        for role in ("survey", "inventory", "direction"):
+            entry = previous["roles"][role]
+            entry["fallback"] = entry.pop("second_fallback")
+        self.cfg.write_text(json.dumps(previous))
+        with sqlite3.connect(self.jobs.path) as db:
+            db.execute("UPDATE meta SET value=? WHERE key='profile'", (digest(self.cfg),))
+            db.execute("INSERT INTO meta VALUES('v1_revision','legacy')")
+            db.execute("UPDATE tasks SET attempts=2,state='active' WHERE id='retry'")
+            db.execute(
+                "INSERT INTO attempts(ticket,task,number,model,effort,started) VALUES('prior','retry',2,?,'medium',100)",
+                (FABLE,),
+            )
+        before = self.jobs.status()
+        with (self.root / ".coordinator.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertTrue(upgrade(self.root, OLD, NEW, PRIOR, live=True)["changed"])
+            self.assertFalse(upgrade(self.root, OLD, NEW, PRIOR, live=True)["changed"])
+        self.assertEqual(self.jobs.status(), {**before, "revision": NEW})
+        self.assertEqual(self.jobs.fail("prior", "failed", "legacy")["state"], "failed")
+        (first,) = self.jobs.claim()
+        self.assertEqual(first["id"], "fresh")
+        self.jobs.fail(first["ticket"], "failed", "test")
+        (second,) = self.jobs.claim()
+        self.assertEqual(second["spawn"]["model"], "anthropic/claude-sonnet-5-5")
+        with sqlite3.connect(self.jobs.path) as db:
+            meta = dict(db.execute("SELECT key,value FROM meta"))
+            self.assertEqual(meta["v1_revision"], "legacy")
+            self.assertEqual(meta["v2_revision"], OLD)
+
+    def test_no_live_change_to_runtime_limits(self):
+        with self.assertRaisesRegex(ValueError, "unchanged v2"):
+            upgrade(self.root, OLD, NEW, PRIOR, live=True)
+        self.assertEqual(self.jobs.status(), self.before)

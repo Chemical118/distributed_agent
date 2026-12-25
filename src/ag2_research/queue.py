@@ -23,6 +23,7 @@ from .policy import (
     checked_root,
     digest,
     encode,
+    has_next,
     identity,
     inside,
     packet,
@@ -293,9 +294,15 @@ class Queue:
         detail = _text(detail, "failure without credentials")
         with self._transaction(write=True) as db:
             row = self._active(db, ticket)
-            state = (
-                "blocked" if cause == "blocked" else ("queued" if row["number"] == 1 else "failed")
-            )
+            role = db.execute(
+                "SELECT json_extract(spec,'$.role') FROM tasks WHERE id=?", (row["task"],)
+            ).fetchone()[0]
+            if cause == "blocked":
+                state = "blocked"
+            elif has_next(role, row["number"], row["model"], row["effort"]):
+                state = "queued"
+            else:
+                state = "failed"
             db.execute(
                 "UPDATE attempts SET ended=?,outcome=?,detail=? WHERE ticket=?",
                 (_now(), cause, detail, ticket),

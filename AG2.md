@@ -12,9 +12,20 @@ scripts/ag2_session.sh check
 scripts/ag2_session.sh start "$(git rev-parse HEAD)"
 ```
 
-Only `start` launches a model. It requires a clean checkout and the exact commit. It keeps the workspace and the previous study’s backing data read-only, with a writable mount for the new project. This is protection against accidental writes to those paths. The surrounding system and network remain available to the trusted local session. The launcher takes a single coordinator lock, sets a private cache, installs the [session instructions](src/ag2_research/session.md) as the new project’s AGENTS.md, creates the initial tasks idempotently and runs Astra max in the foreground. It also writes a local summary every 12 hours while the session is running. There is no cloud schedule or outbound notification.
+Both `start` and `resume` launch Codex. Each requires a clean checkout and the exact commit. It keeps the workspace and the previous study’s backing data read-only, with a writable mount for the new project. This is protection against accidental writes to those paths. The surrounding system and network remain available to the trusted local session. The launcher takes a single coordinator lock, sets a private cache, installs the [session instructions](src/ag2_research/session.md) as the new project’s AGENTS.md, creates the initial tasks idempotently and runs Astra max in the foreground. It also writes a local summary every 12 hours while the session is running. There is no cloud schedule or outbound notification.
 
 Finish or stop the old coordinator before restarting the same command. Restarting creates a fresh conversation over the durable queue. Review outstanding tickets before reassigning work. A changed commit, profile or local instructions will not overwrite prior state. Check changes and retain a separate record of any migration.
+
+### Apply the v2 policy to an existing run
+
+Drain active assignments, preserve the checkpoint, and exit the old coordinator after its background work has finished. From a clean source checkout, run the following with the previous pinned revision and the existing coordinator UUID.
+
+```bash
+PYTHONPATH=src python -B -m ag2_research --root ../research/ag2_output_discover_dist upgrade-policy --from-revision "$previous_commit"
+scripts/ag2_session.sh resume "$(git rev-parse HEAD)" "$coordinator_uuid"
+```
+
+The upgrade takes the coordinator lock and rejects active leases and modified instructions. It backs up the previous profile, instructions and SQLite queue in the private checkpoints directory. Recorded attempts retain their original models. Newly issued attempts follow v2. A repeated upgrade to the same commit is idempotent. The report clock and Colab accounting remain unchanged.
 
 ## Operate the queue
 
@@ -28,10 +39,10 @@ python -B -m ag2_research profile
 python -B -m ag2_research init
 python -B -m ag2_research seed
 python -B -m ag2_research status
-python -B -m ag2_research claim --count 12
+python -B -m ag2_research claim --count 16
 ```
 
-A claim is a reservation. It returns native `spawn_agent` arguments and a ticket. The coordinator calls the tool and immediately records its actual agent ID. There is no automatic model call from Python. Jobs occupy a slot until they are closed. Up to four survey, four analysis, two discovery and two review agents may run simultaneously. The first 12 jobs initially occupy eight slots because eight compete for the four survey slots.
+A claim is a reservation. It returns native `spawn_agent` arguments and a ticket. The coordinator calls the tool and immediately records its actual agent ID. There is no automatic model call from Python. Jobs occupy a slot until they are closed. The global cap is 16 active assignments. The scheduler prioritizes five survey, five analysis, three discovery and three review slots, lending unused capacity to ready work. The initial portfolio contains 12 jobs. Prepare independent follow-ups in advance and refill as work finishes. Stagger starts and respect provider backoff when rate limited.
 
 ```bash
 python -B -m ag2_research bind "$ticket" "$agent_id"
@@ -46,7 +57,7 @@ Each attempt owns a distinct `experiments/<id>/<attempt>/` directory. Its report
 
 Use `negative` for measured negatives and `blocked` for inaccessible work. A candidate requires a nested, [evidence-backed record](src/ag2_research/evidence.py). See the [offline examples](tests/test_ag2_evidence.py). Only a separately logged verification report with a matching hash and verified_candidate_id can satisfy the final queue review check. File identity is checked mechanically. Scientific validity and cohort independence still require review.
 
-Use `fail TICKET failed REASON` only after confirming the native attempt stopped. On the first failure the same ID becomes ready for one Astra fallback. A second failure remains visible. Access restrictions are recorded as blocked. No lease is silently stolen. To revise an input, create a new task ID and retain the previous outcome. Use `add FILE` to load a topologically ordered JSON array as shown in the session instructions.
+Use `fail TICKET failed REASON` only after confirming the native attempt stopped. On a first retryable failure, Sonnet moves to Fable medium, Opus to Fable high and primary Fable to Astra xhigh. A fallback never chains into another fallback. A second failure remains visible. Access restrictions are recorded as blocked. No lease is silently stolen. To revise an input, create a new task ID and retain the previous outcome. Use `add FILE` to load a topologically ordered JSON array as shown in the session instructions.
 
 ```bash
 python -B -m ag2_research find CAGE

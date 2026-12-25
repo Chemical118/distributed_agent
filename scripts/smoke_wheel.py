@@ -54,7 +54,7 @@ def main() -> int:
                 "import distributed_agents, dotenv, jsonschema",
                 "from ag2_research.policy import profile",
                 "assert files('ag2_research').joinpath('session.md').is_file()",
-                "assert profile()['parallel_limit'] == 12",
+                "assert profile()['parallel_limit'] == 16",
                 "package_path = Path(distributed_agents.__file__).resolve()",
                 "assert package_path.is_relative_to(Path.cwd() / 'venv')",
                 "assert distributed_agents.__version__ == '0.0.0'",

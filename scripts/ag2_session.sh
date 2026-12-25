@@ -9,7 +9,11 @@ old="$workspace/research/ag2_output_discovery"
 mode=${1:-}
 case "$mode" in
   check|start) ;;
-  *) echo "usage: $0 check | start FULL_FORK_COMMIT" >&2; exit 2 ;;
+  resume)
+    [[ ${3:-} =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || {
+      echo "resume requires an explicit session UUID" >&2; exit 2;
+    } ;;
+  *) echo "usage: $0 check | start FULL_FORK_COMMIT | resume FULL_FORK_COMMIT SESSION_UUID" >&2; exit 2 ;;
 esac
 for tool in bwrap codex python git flock findmnt; do command -v "$tool" >/dev/null; done
 export PYTHONDONTWRITEBYTECODE=1
@@ -18,7 +22,7 @@ export PAPER_READER_CACHE="$root/literature/cache"
 export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=2
 export AG2_FORK="$repo" AG2_WORK="$root"
 python -B -c 'from ag2_research.policy import checked_root; import os, pathlib; checked_root(pathlib.Path(os.environ["AG2_WORK"]))'
-if [[ $mode == start ]]; then
+if [[ $mode != check ]]; then
   revision=$(git -C "$repo" rev-parse HEAD)
   [[ "$revision" == "${2:-}" ]] || { echo "commit mismatch" >&2; exit 1; }
   [[ -z $(git --no-optional-locks -C "$repo" status --porcelain) ]] || {
@@ -47,5 +51,7 @@ bwrap "${mounts[@]}" -- bash -eu -c '
 '
 if [[ $mode == check ]]; then exit 0; fi
 export AG2_REVISION=$revision
+unset AG2_RESUME_ID
+if [[ $mode == resume ]]; then export AG2_RESUME_ID=$3; fi
 # Prevent two live coordinators. Do not expose a TUI daemon outside this namespace.
 exec bwrap "${mounts[@]}" -- flock -n -E 73 -o .coordinator.lock bash "$repo/scripts/ag2_host.sh"

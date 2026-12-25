@@ -204,6 +204,8 @@ class Queue:
             raise ValueError(f"select 1..{LIMIT} assignments")
         result = []
         with self._transaction(write=True) as db:
+            if json.loads((self.root / "config/profile.json").read_text()) != profile():
+                raise ValueError("migrate project policy before claiming tasks")
             rows = db.execute(
                 "SELECT id,spec,state,attempts FROM tasks ORDER BY attempts DESC,rowid"
             ).fetchall()
@@ -211,16 +213,29 @@ class Queue:
             active = Counter(
                 ROLES[json.loads(r["spec"])["role"]][0] for r in rows if r["state"] == "active"
             )
+            # Keep the order of retries and then arrival within each pass.
+            # Fill each role's target before lending its unused slots.
+            remaining = min(count, LIMIT - sum(active.values()))
+            if remaining <= 0:
+                return []
+            preferred, overflow = [], []
             for row in rows:
-                if sum(active.values()) >= LIMIT or len(result) >= count:
-                    break
-                if row["state"] != "queued" or job_id and job_id != row["id"]:
+                if row["state"] != "queued" or (job_id and job_id != row["id"]):
                     continue
                 spec = json.loads(row["spec"])
-                role, job = spec["role"], spec["id"]
-                pool = ROLES[role][0]
-                if active[pool] >= POOL[pool] or not set(spec["after"]) <= completed:
+                if not set(spec["after"]) <= completed:
                     continue
+                pool = ROLES[spec["role"]][0]
+                if active[pool] < POOL[pool]:
+                    preferred.append((row, spec))
+                    active[pool] += 1
+                    if len(preferred) >= remaining:
+                        break
+                elif len(overflow) < remaining:
+                    overflow.append((row, spec))
+
+            for row, spec in (preferred + overflow)[:remaining]:
+                job = spec["id"]
                 files = []
                 for relative, hashed in spec["inputs"].items():
                     file = _input(self.root, relative)
@@ -253,7 +268,6 @@ class Queue:
                     ),
                 )
                 result.append(dict(id=job, ticket=ticket, directory=str(folder), spawn=assignment))
-                active[pool] += 1
         return result
 
     @staticmethod

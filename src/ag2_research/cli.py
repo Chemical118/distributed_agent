@@ -26,6 +26,9 @@ def configure(parser):
     commands.add_parser("profile", help="show role and budget defaults without starting work")
     init = commands.add_parser("init", help="initialize private storage only")
     init.add_argument("--revision", help="full fork commit, default current checkout HEAD")
+    commands.add_parser(
+        "upgrade-policy", help="upgrade a stopped v1 project to this checkout"
+    ).add_argument("--from-revision", required=True)
     commands.add_parser("seed", help="enqueue the initial portfolio once")
     commands.add_parser("status", help="show jobs and outstanding attempt receipts")
     commands.add_parser("assets", help="show input availability, never credential values")
@@ -72,6 +75,10 @@ def _dispatch(args):
         if len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
             raise ValueError("specify a full commit SHA with --revision")
         return initialize(root, revision)
+    if op == "upgrade-policy":
+        from .upgrade import upgrade_checkout
+
+        return upgrade_checkout(root, args.from_revision)
     if op == "assets":
         from .assets import asset_status
 

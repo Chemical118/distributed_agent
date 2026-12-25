@@ -38,6 +38,11 @@ class SessionTests(unittest.TestCase):
 set -eu
 if [[ "$1" == --version ]]; then echo mock; exit; fi
 [[ $1 == --no-daemon && $PWD == "$AG2_WORK" && -f AGENTS.md ]]
+[[ " $* " == *" agents.max_concurrent_threads_per_session=16 "* ]]
+if [[ -n ${AG2_RESUME_ID:-} ]]; then
+    [[ $2 == resume && " $* " == *" $AG2_RESUME_ID "* ]]
+    printf '%s' "$AG2_RESUME_ID" > resumed.id
+fi
 [[ $(findmnt -n -o VFS-OPTIONS -T ../ag2_output_discovery/data) == ro,* ]]
 [[ "$*" == *gpt-6.3-astra* && "$*" == *model_reasoning_effort=*max* ]]
 python -B -m ag2_research status > called.json
@@ -86,6 +91,14 @@ python -B -m ag2_research status > called.json
             self.assertEqual(
                 (new / "AGENTS.md").read_bytes(),
                 (repo / "src/ag2_research/session.md").read_bytes(),
+            )
+            uid = "00000000-0000-7000-8000-000000000000"
+            self.assertNotEqual(launch("resume", sha, "bad").returncode, 0)
+            resume = launch("resume", sha, uid)
+            self.assertEqual(resume.returncode, 0, resume.stderr)
+            self.assertEqual((new / "resumed.id").read_text(), uid)
+            self.assertEqual(
+                json.loads((new / "called.json").read_text())["counts"], {"queued": 12}
             )
             self.assertFalse(list(backing.iterdir()))
             self.assertEqual(list(ref.iterdir()), [ref / "data"])

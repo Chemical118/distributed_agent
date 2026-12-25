@@ -13,11 +13,12 @@ MAIN = {"model": ASTRA, "reasoning_effort": "max"}
 FABLE = "anthropic/claude-fable-5-2"
 OPUS = "anthropic/claude-opus-5-6"
 SONNET = "anthropic/claude-sonnet-5-6"
-FALLBACK = {FABLE: "xhigh", OPUS: "high", SONNET: "medium"}
-LIMIT = 12
-POOL = {"survey": 4, "analysis": 4, "discovery": 2, "review": 2}
+# Only the original role selects a fallback. Never recurse on its model.
+FALLBACK = {FABLE: (ASTRA, "xhigh"), OPUS: (FABLE, "high"), SONNET: (FABLE, "medium")}
+POOL = {"survey": 5, "analysis": 5, "discovery": 3, "review": 3}
+LIMIT = sum(POOL.values())
 REPORT_HOURS = 12
-# A pool controls concurrency even on fallback. A role controls the science brief.
+# A pool sets a soft target. All ready work shares the global concurrency limit.
 ROLES = {
     "survey": (
         "survey",
@@ -134,16 +135,18 @@ def route(role: str, attempt: int) -> dict:
     if attempt == 1:
         return {"model": model, "reasoning_effort": "xhigh"}
     if attempt == 2:
-        return {"model": ASTRA, "reasoning_effort": FALLBACK[model]}
+        fallback, effort = FALLBACK[model]
+        return {"model": fallback, "reasoning_effort": effort}
     raise ValueError("two starts maximum per work item")
 
 
 def profile() -> dict:
     return {
-        "schema": 1,
+        "schema": 2,
         "main": MAIN,
         "parallel_limit": LIMIT,
         "pools": POOL,
+        "borrow_unused_slots": True,
         "report_hours": REPORT_HOURS,
         "heads": HEADS,
         "paper_only": ["BULK_GENE_EXPRESSION"],

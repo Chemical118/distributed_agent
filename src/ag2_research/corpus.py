@@ -9,7 +9,7 @@ from importlib.resources import files
 from pathlib import Path
 
 from .evidence import validate_candidate
-from .policy import digest, encode, identity, inside
+from .policy import LIMIT, digest, encode, identity, inside
 from .queue import Queue
 
 
@@ -45,7 +45,7 @@ def snapshot(queue: Queue, label: str, parquet=False) -> dict:
         "--id-field",
         "id",
         "--slice-count",
-        str(min(len(rows), 12)),
+        str(min(len(rows), LIMIT)),
         "--task",
         queue.root / "config/profile.json",
         "--out-dir",

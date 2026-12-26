@@ -11,6 +11,7 @@ _REVIEWERS = {
     "fable": ("Fable", "Claude Code 5.2 xhigh"),
     "opus": ("Opus", "Claude Code 5.6 xhigh"),
 }
+_FAMILIES = (("neon",), ("astra",), ("fable", "opus"))
 _TEAMS = ("ag_toy", "ag_toy_dist_run")
 _RUBRIC = (
     ("독창성", 25),
@@ -52,6 +53,7 @@ class _Tally:
     totals: dict[str, int]
     equal: Fraction | None
     family: Fraction | None
+    family_count: int
 
     @property
     def spread(self):
@@ -62,7 +64,7 @@ class _Tally:
         flags = []
         if len(self.counted) < 4:
             missing = _names(k for k in _REVIEWERS if k not in self.counted)
-            flags.append(f"4표 미달 ({missing} 미반영)")
+            flags.append(f"4표 미달 ({missing} 미반영) · {self.family_count}개 계열 반영")
         fatal = _names(k for k, review in self.counted.items() if review["fatal"])
         if fatal:
             flags.append(f"치명적 결함 제기 ({fatal})")
@@ -84,11 +86,14 @@ def _tally(cid, rounds):
     counted = {k: second.get(k, review) for k, review in first.items()}
     totals = {k: _total(review) for k, review in counted.items()}
     equal = Fraction(sum(totals.values()), len(totals)) if totals else None
-    family = None
-    if len(totals) == 4:
-        claude = Fraction(totals["fable"] + totals["opus"], 2)
-        family = (totals["neon"] + totals["astra"] + claude) / 3
-    return _Tally(first, second, counted, totals, equal, family)
+    # Give each represented family one share, even if only one Claude voted.
+    means = []
+    for group in _FAMILIES:
+        scores = [totals[k] for k in group if k in totals]
+        if scores:
+            means.append(Fraction(sum(scores), len(scores)))
+    family = sum(means) / len(means) if means else None
+    return _Tally(first, second, counted, totals, equal, family, len(means))
 
 
 def _mean(value):
@@ -97,9 +102,9 @@ def _mean(value):
 
 def _sensitivity(tallies):
     """두 집계의 비교 집단을 맞추고 동점 및 상대 순서의 변화도 감지한다."""
-    complete = {cid: t for cid, t in tallies.items() if t.family is not None}
-    if len(complete) < 2:
-        return {cid: "비교 대상 부족" for cid in complete}
+    eligible = {cid: t for cid, t in tallies.items() if t.counted}
+    if len(eligible) < 2:
+        return {cid: "비교 대상 부족" for cid in eligible}
 
     def standing(scores, cid):
         above = {k for k, score in scores.items() if score > scores[cid]}
@@ -107,10 +112,10 @@ def _sensitivity(tallies):
         label = ("공동 " if len(tied) > 1 else "") + f"{len(above) + 1}위"
         return label, (above, tied)
 
-    equal = {cid: t.equal for cid, t in complete.items()}
-    family = {cid: t.family for cid, t in complete.items()}
+    equal = {cid: t.equal for cid, t in eligible.items()}
+    family = {cid: t.family for cid, t in eligible.items()}
     labels = {}
-    for cid in complete:
+    for cid in eligible:
         before, a = standing(equal, cid)
         after, b = standing(family, cid)
         change = "민감" if a != b else "유지"
@@ -153,10 +158,14 @@ def _summary(tallies, candidates):
                f"| {_mean(t.equal)} | {_mean(t.family)} | {sensitivity.get(cid, '비교 불가')} "
                f"| {t.cautions()} |")
     yield ""
-    yield ("- 동일 평균은 유효표에 같은 가중치를 줍니다. 계열별 평균은 4표일 때만 "
-           "`(Neon + Astra + (Fable + Opus) / 2) / 3`으로 계산합니다.")
-    yield ("- 4표 후보끼리 동일 평균 순위 → 계열별 평균 순위를 비교합니다. "
+    yield ("- 동일 평균은 유효표를 한 표씩 반영합니다. 계열별 평균은 Neon, Astra, Claude의 "
+           "계열별 점수에 같은 가중치를 줍니다. Claude는 Fable과 Opus 중 유효한 점수의 평균입니다.")
+    yield ("- 후보별로 유효표가 있는 계열만 반영합니다. 한 표라도 있으면 두 평균과 순위를 다시 계산하고 "
+           "유효표가 없는 후보는 순위에서 제외합니다.")
+    yield ("- 동일 평균 순위 → 계열별 평균 순위를 비교합니다. "
            "다른 후보와의 순서나 동점 관계가 바뀌면 민감으로 표시합니다.")
+    if len({frozenset(t.counted) for t in tallies.values() if t.counted}) > 1:
+        yield "- 후보마다 참여 위원이 다릅니다. 위원 구성 차이도 순위에 영향을 줄 수 있습니다."
     yield "- 4표 미달, 치명적 결함 제기, 최고·최저 차이 15점 이상은 각각 표시합니다."
     yield "- 점수로 연구 방향을 자동 변경하지 않습니다. 두 팀이 근거와 반론을 검토해 다음 실험을 결정합니다."
     yield ""

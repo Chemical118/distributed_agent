@@ -151,6 +151,31 @@ class Retry(unittest.TestCase):
         self.assertNotIn("private@example.org",str(record))
         self.assertNotIn('votes',self.stage(lambda *a:{'extra@example.org':vote()}))
 
+    def test_offline_recount_validates_partial_ballots_without_live_work(self):
+        def store(stage,key,record):
+            _,model,effort=cli.MODELS[key]
+            p.task_path(self.folder,stage,key).write_text(p.dump(dict(record,model=model,effort=effort)))
+        partial=self.stage(lambda key,query,ids:{cid:vote(10) for cid in ids if cid!='C02'})
+        store(1,'opus',partial)
+        store(1,'neon',{'votes':{cid:vote(15) for cid in self.cards}})
+        store(1,'astra',{'error':'심사 응답 거절'})
+        store(2,'neon',{'votes':{'C01':vote(20),'C03':vote(25)}})
+        store(2,'fable',{'votes':{'C02':vote(1)}})
+        notes=[]
+        with patch.object(p,'wait_files',side_effect=AssertionError('live wait')), \
+             patch.object(p,'atomic',side_effect=AssertionError('unexpected write')):
+            rounds,errors=p.collect_rounds(self.folder,self.cards,notes)
+            p.collect_rounds(self.folder,self.cards,notes)
+        self.assertEqual(len(notes),1)
+        self.assertEqual(set(rounds[0]['opus']),{'C01','C03'})
+        self.assertEqual(set(rounds[1]),{'neon'})
+        self.assertIn('거절',errors[0]['astra'])
+        self.assertIn('C02',errors[1]['neon'])
+        text=p.render('2026-12-28','20261228T0000',self.candidates,rounds,errors,notes)
+        self.assertIn('| 2/4 | 72.50 | 72.50 |',text)
+        self.assertIn('유효 5/12표',text)
+        self.assertIn('1차 반영 3표',text)
+
     def test_two_rounds_isolate_candidates_and_retry_only_once(self):
         calls={}
         launches=[]

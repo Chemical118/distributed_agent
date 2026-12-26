@@ -67,22 +67,24 @@ class AggregationTests(unittest.TestCase):
         revised = (100, 91, 58, 7)
         for states in product(("none", "first", "second", "both"), repeat=4):
             with self.subTest(states=states):
-                first, second, valid = {}, {}, []
-                for i, state in enumerate(states):
+                first, second, valid = {}, {}, {}
+                for key, state, before, after in zip(KEYS, states, initial, revised):
                     if state in ("first", "both"):
-                        first[KEYS[i]] = {"C01": review(initial[i])}
-                        valid.append(initial[i] if state == "first" else revised[i])
+                        first[key] = {"C01": review(before)}
+                        valid[key] = before if state == "first" else after
                     if state in ("second", "both"):
-                        second[KEYS[i]] = {"C01": review(revised[i])}
+                        second[key] = {"C01": review(after)}
 
+                # Fable과 Opus가 모두 유효할 때만 Neon과 Astra의 유효표를 두 번씩 센다.
+                weighted = list(valid.values())
+                if "fable" in valid and "opus" in valid:
+                    weighted.extend(valid[k] for k in ("neon", "astra") if k in valid)
+                equal = f"{sum(valid.values()) / len(valid):.2f}" if valid else "—"
+                family = f"{sum(weighted) / len(weighted):.2f}" if weighted else "—"
+                rank = "비교 대상 부족" if valid else "비교 불가"
                 text = report(first, second)
-                equal = f"{sum(valid) / len(valid):.2f}" if valid else "—"
-                family = "—"
-                if len(valid) == 4:
-                    n, a, f, o = valid
-                    family = f"{(2 * n + 2 * a + f + o) / 6:.2f}"
                 row = summary(text)
-                self.assertIn(f"| {len(valid)}/4 | {equal} | {family} |", row)
+                self.assertIn(f"| {len(valid)}/4 | {equal} | {family} | {rank} |", row)
                 self.assertEqual("4표 미달" in row, len(valid) < 4)
                 self.assertIn(f"1차 반영 {states.count('first')}표", text)
                 self.assertIn(f"2차 단독 제외 {states.count('second')}건", text)
@@ -93,13 +95,13 @@ class AggregationTests(unittest.TestCase):
         second["fable"]["C01"]["fatal"] = True
         text = report(first, second, candidates={"C01": candidate(), "C02": candidate("ag_toy_dist_run")})
         row = summary(text)
-        self.assertIn("| 2/4 | 77.50 | — | 비교 불가 |", row)
+        self.assertIn("| 2/4 | 77.50 | 77.50 | 1위 → 1위 · 유지 |", row)
         self.assertNotIn("치명적 결함", row)
         self.assertIn("최고 90점 (Neon) · 최저 65점 (Astra)", text)
         self.assertIn("Fable · 2차 단독 평가 제외 (독립 1차 없음)", text)
         self.assertIn("Astra · 1차 반영 (2차 없음)", text)
         self.assertIn("| **90점** (2차) | **65점** (1차) | 2차 단독 제외 | — |", text)
-        self.assertIn("| 1/4 | 55.00 | — |", summary(text, "C02"))
+        self.assertIn("| 1/4 | 55.00 | 55.00 | 2위 → 2위 · 유지 |", summary(text, "C02"))
 
     def test_fifteen_point_boundary_and_independent_flags(self):
         for gap in (14, 15, 16):
@@ -123,14 +125,29 @@ class AggregationTests(unittest.TestCase):
         self.assertIn("치명적 결함 제기 (Neon)", summary(text))
         self.assertIn("| 치명적 결함 | 없음 → 제기 | 없음 → 없음 | 없음 → 없음 | 제기 → 없음 |", text)
 
-    def test_family_weight_reverses_rank_only_within_complete_cohort(self):
+    def test_both_rankings_include_candidates_missing_opus(self):
         first = stage(C01=[90, 90, 50, 50], C02=[72] * 4,
                       C03=[80] * 4, C04=[100, 100, 100, None])
         text = report(first, {}, candidates={f"C0{i}": candidate() for i in range(1, 5)})
-        self.assertIn("| 70.00 | 76.67 | 3위 → 2위 · 민감 |", summary(text))
-        self.assertIn("| 72.00 | 72.00 | 2위 → 3위 · 민감 |", summary(text, "C02"))
-        self.assertIn("1위 → 1위 · 유지", summary(text, "C03"))
-        self.assertIn("| 100.00 | — | 비교 불가 |", summary(text, "C04"))
+        self.assertIn("| 후보 | 제출팀 | 유효표 | 동일 평균 | 계열별 평균 | 순위 민감도 | 판단 유의점 |", text)
+        self.assertIn("| 70.00 | 76.67 | 4위 → 3위 · 민감 |", summary(text))
+        self.assertIn("| 72.00 | 72.00 | 3위 → 4위 · 민감 |", summary(text, "C02"))
+        self.assertIn("2위 → 2위 · 유지", summary(text, "C03"))
+        self.assertIn("| 3/4 | 100.00 | 100.00 | 1위 → 1위 · 유지 |", summary(text, "C04"))
+        self.assertIn("4표 미달", summary(text, "C04"))
+
+    def test_averaging_present_families_can_reverse_partial_vote_ranks(self):
+        # C01은 Neon 90점과 Fable·Opus 평균 45점, C02는 세 계열이 각 한 표다.
+        first = stage(C01=[90, None, 30, 60], C02=[80, 65, 50, None])
+        text = report(first, {}, candidates={"C01": candidate(), "C02": candidate()})
+        self.assertIn("| 3/4 | 60.00 | 67.50 | 2위 → 1위 · 민감 |", summary(text))
+        self.assertIn("| 3/4 | 65.00 | 65.00 | 1위 → 2위 · 민감 |", summary(text, "C02"))
+
+    def test_zero_score_counts_but_zero_votes_do_not_supply_a_comparison(self):
+        first = stage(C01=[None, None, None, 0])
+        text = report(first, {}, candidates={"C01": candidate(), "C02": candidate()})
+        self.assertIn("| 1/4 | 0.00 | 0.00 | 비교 대상 부족 |", summary(text))
+        self.assertIn("| 0/4 | — | — | 비교 불가 |", summary(text, "C02"))
 
     def test_ties_have_competition_ranks_and_breaking_them_is_sensitive(self):
         first = stage(C01=[76, 76, 64, 64], C02=[70] * 4, C03=[0] * 4)

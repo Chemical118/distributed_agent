@@ -195,7 +195,8 @@ def start_window(folder,key):
 
 def results(folder,stage,expected,limit,notices):
     paths=[task_path(folder,stage,k) for k in expected]
-    late=set(wait_files(folder,paths,stage_budget(limit)))
+    late=({p for p in paths if not p.is_file()} if limit is None
+          else set(wait_files(folder,paths,stage_budget(limit))))
     votes={}; errors={}
     for k,p in zip(expected,paths):
         if p in late:
@@ -206,8 +207,10 @@ def results(folder,stage,expected,limit,notices):
             attempts=record.get('attempts',[])
             if len(attempts)==2:
                 first,retry=attempts
-                notices.append(f"{stage}차 {k.capitalize()} · {first['error']} · "
-                               f"재시도 {len(retry['ids'])}건 중 {len(retry['accepted'])}건 통과")
+                note=(f"{stage}차 {k.capitalize()} · {first['error']} · "
+                      f"재시도 {len(retry['ids'])}건 중 {len(retry['accepted'])}건 통과")
+                if note not in notices:
+                    notices.append(note)
             if 'error' in record:
                 errors[k]=record['error']
                 if 'votes' not in record:continue
@@ -251,20 +254,26 @@ def run_rounds(folder,candidates,launch=start_window,limit=ROUND_LIMIT,notices=N
                 break
             atomic(folder/(key+'.window'),str(wid)+'\n')
             break
+    return collect_rounds(folder,cards,notices,limit=limit)
+
+def collect_rounds(folder,cards,notices,*,limit=None):
+    """Without a live deadline, read existing ballots only. Never wake a reviewer."""
     first,e1=results(folder,1,{k:cards for k in MODELS},limit,notices)
     second_ids={}
     # Barrier: all first ballots finish or time out before any feedback is released.
     for key in MODELS:
+        others=[v for k,v in first.items() if k!=key]
+        own={cid:v for cid,v in first.get(key,{}).items() if any(cid in peer for peer in others)}
+        if own:
+            second_ids[key]=own
+        if limit is None:
+            continue
         data={'run':False}
-        if key in first:
-            others=[v for k,v in first.items() if k!=key]
-            own={cid:v for cid,v in first[key].items() if any(cid in peer for peer in others)}
+        if own:
             peers=[{cid:v for cid,v in peer.items() if cid in own} for peer in others]
             peers=[v for v in peers if v]
             secrets.SystemRandom().shuffle(peers)
-            if own:
-                data={'run':True,'own':own,'others':peers}
-                second_ids[key]=own
+            data={'run':True,'own':own,'others':peers}
         path=folder/f'feedback-{key}.json'
         if not path.exists():atomic(path,dump(data))
     second,e2=results(folder,2,second_ids,limit,notices)
@@ -335,13 +344,7 @@ def daily(box,clock,*,launch=start_window,limit=ROUND_LIMIT):
             report=render(day,slot,cands,rounds,errors,notes)
         except Exception as exc:
             notes.append('심사 실행 중단. 운영 기록을 확인하세요. ('+type(exc).__name__+')')
-            rounds,errors=[{},{}],[{},{}]
-            for s in (1,2):
-                for k in MODELS:
-                    p=task_path(folder,s,k)
-                    if p.is_file():
-                        try: rounds[s-1][k]=clean_votes(read(p)['votes'],cands)
-                        except Exception: errors[s-1][k]='완료 확인 불가'
+            rounds,errors=collect_rounds(folder,blind(cands),notes)
             report=render(day,slot,cands,rounds,errors,notes)
             publish_final(box,folder,out,day,report)
             raise

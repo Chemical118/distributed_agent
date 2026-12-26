@@ -1,0 +1,208 @@
+"""Replay terminal markers and synthetic ballots offline, never a live CLI."""
+import json
+import subprocess
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+import panel as p
+import review_cli as cli
+from submission import blind
+
+
+def vote(n=20):
+    return dict(scores=[n,16,12,13,5,6,3],strength="basis",objection="critique",
+                test="compare",fatal=False,confidence="medium",revision="unchanged")
+
+
+def synthetic_cli(output, code=1, err=b'', timeout=False):
+    """Use the real stdout/stderr and parse paths without spawning a process."""
+    class Fake:
+        def __init__(self,cmd,**opts):
+            self.returncode=code
+            self.pid=12345
+            opts['stdout'].write(output)
+            opts['stderr'].write(err)
+        def communicate(self,**opts):
+            if timeout:
+                raise subprocess.TimeoutExpired('fake',opts['timeout'])
+        def wait(self):
+            return self.returncode
+    with patch.object(cli,'command',return_value=([],b'',b'')), \
+         patch.object(cli.subprocess,'Popen',Fake),patch.object(cli.os,'killpg'):
+        return cli.run('opus','demo',['C01'])
+
+
+class TerminalStatus(unittest.TestCase):
+    def test_refusal_even_when_subtype_success_or_simultaneous_transport_error(self):
+        raw=b'{"type":"result","subtype":"success","is_error":true,"stop_reason":"refusal"}'
+        for code in (0,1):
+            with self.subTest(code=code),self.assertRaises(cli.ReviewRefusal):
+                synthetic_cli(raw,code,err=b'429 rate limit')
+        with self.assertRaises(cli.ReviewRefusal):
+            synthetic_cli(b'{}',1,err=b'refusal')
+        with self.assertRaises(cli.ReviewRefusal):
+            synthetic_cli(b'broken',0,err=b'model refused')
+        with self.assertRaises(cli.ReviewRefusal):
+            synthetic_cli(raw,timeout=True)
+
+    def test_provider_refusal_variants(self):
+        for name,raw in [
+            ('neon',b'{"event":"result","result":{"status":"FAILED","finishReason":"SAFETY"}}'),
+            ('neon',b'{"event":"result","result":{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}}'),
+            ('astra',b'{"error":{"code":"content_policy_violation"}}'),
+            ('astra',b'{"type":"refusal"}'),
+            ('astra',b'{"refusal":"declined"}'),
+            ('fable',b'{"is_error":true,"result":"API Error: content_filter"}'),
+            ('opus',b'{"result":"I cannot assist with that request."}'),
+        ]:
+            with self.subTest(name=name,raw=raw),self.assertRaises(cli.ReviewRefusal):
+                cli.parse(name,raw)
+        payload={'C01':dict(vote(),strength="a study of refusal rates")}
+        self.assertEqual(cli.parse('astra',json.dumps(payload).encode()),payload)
+
+    def test_transport_failures_are_retryable(self):
+        for raw,err,timeout,reason in [
+            (b'{"is_error":true,"result":"API Error: 502"}',b'',False,'502'),
+            (b'',b'connection refused',False,'실행 오류'),
+            (b'',b'429 rate limit',False,'호출 한도'),
+            (b'',b'',True,'40분'),
+        ]:
+            with self.subTest(reason=reason),self.assertRaisesRegex(cli.ReviewError,reason) as m:
+                synthetic_cli(raw,err=err,timeout=timeout)
+            self.assertNotIsInstance(m.exception,cli.ReviewRefusal)
+
+
+class Retry(unittest.TestCase):
+    def setUp(self):
+        folder=tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder=Path(folder.name)
+        self.candidates={cid:dict(title=cid,question="q",evidence="9/10",limits="unknown",
+                                  overlap="none",request="compare",source="local",owner="team")
+                         for cid in ('C01','C02','C03')}
+        self.cards=blind(self.candidates)
+        wait=patch.object(p,'RETRY_WAIT',0)
+        wait.start()
+        self.addCleanup(wait.stop)
+
+    def stage(self,runner):
+        return p.review_stage(self.folder,'opus',1,self.cards,None,runner)
+
+    def test_observed_cli_refusal_no_retry(self):
+        def fake(*args):
+            return synthetic_cli(b'{"subtype":"success","is_error":true,"stop_reason":"refusal"}')
+        record=self.stage(fake)
+        self.assertEqual(len(record['attempts']),1)
+        self.assertTrue(record['attempts'][0]['refusal'])
+        self.assertNotIn('votes',record)
+
+    def test_same_reviewer_full_retry_only_on_failure(self):
+        for failure in (b'{"is_error":true,"result":"API Error: 502"}', b'not-json'):
+            calls=[]
+            def fake(key,query,ids):
+                calls.append((key,query,ids))
+                if len(calls)==1:
+                    return synthetic_cli(failure,code=int(failure.startswith(b'{')))
+                return {cid:vote() for cid in ids}
+            result=self.stage(fake)
+            self.assertEqual(len(calls),2)
+            self.assertEqual(calls[0],calls[1])
+            self.assertEqual(calls[0][0],'opus')
+            self.assertNotIn('error',result)
+            self.assertEqual(len(result['votes']),3)
+
+    def test_only_failed_ids_retried_and_no_raw_errors(self):
+        calls=[]
+        def fake(key,query,ids):
+            calls.append(ids)
+            if len(calls)==1:
+                return {'C01':vote(25),'C02':dict(vote(),test='private@example.org')}
+            return {cid:vote(5) for cid in ids}
+        record=self.stage(fake)
+        self.assertEqual(calls,[['C01','C02','C03'],['C02','C03']])
+        self.assertEqual(record['votes']['C01'],vote(25))
+        self.assertEqual(record['votes']['C02'],vote(5))
+        self.assertNotIn('private@example.org',str(record))
+        self.assertIn('C02 test',record['attempts'][0]['error'])
+        self.assertIn('C03 누락',record['attempts'][0]['error'])
+        self.assertNotIn('error',record)
+
+    def test_final_refusal_preserves_already_valid_votes(self):
+        def fake(key,query,ids):
+            if len(ids)==3:
+                return {'C01':vote(9),'C02':vote(20),'C03':vote(26)}
+            raise cli.ReviewRefusal()
+        record=self.stage(fake)
+        self.assertEqual(set(record['votes']),{'C01','C02'})
+        self.assertTrue(record['attempts'][1]['refusal'])
+        self.assertEqual(record['attempts'][1]['ids'],['C03'])
+        self.assertIn('C03 scores 1번',record['attempts'][0]['error'])
+
+    def test_two_failures_stop_and_exceptions_stay_private(self):
+        def fail(*args):
+            raise OSError("private@example.org")
+        record=self.stage(fail)
+        self.assertEqual(len(record['attempts']),2)
+        self.assertNotIn('votes',record)
+        self.assertIn("OSError",record['error'])
+        self.assertNotIn("private@example.org",str(record))
+        self.assertNotIn('votes',self.stage(lambda *a:{'extra@example.org':vote()}))
+
+    def test_two_rounds_isolate_candidates_and_retry_only_once(self):
+        calls={}
+        launches=[]
+        futures=[]
+        notes=[]
+        def fake(key,query,ids):
+            packet=json.loads(query.splitlines()[-1])
+            stage=2 if 'peers' in packet else 1
+            history=calls.setdefault((key,stage),[])
+            history.append((ids,packet))
+            if key=='fable':
+                raise cli.ReviewRefusal()
+            ballot={cid:vote() for cid in ids}
+            if key=='opus' and stage==1:
+                ballot['C01']=vote(26)
+            if key=='astra' and stage==2 and len(history)==1:
+                del ballot['C02']
+            return ballot
+        def launch(folder,key):
+            launches.append(key)
+            if key=='neon' and launches.count(key)==1:
+                raise cli.ReviewError('심사 창 실행 실패')
+            futures.append(pool.submit(p.worker,folder,key,runner=fake,limit=2))
+            return '@1'
+        with ThreadPoolExecutor(max_workers=4) as pool,patch.object(p,'GRACE',3):
+            rounds,errors=p.run_rounds(self.folder,self.candidates,launch=launch,limit=2,notices=notes)
+            for future in futures:future.result(timeout=3)
+        self.assertEqual(launches.count('neon'),2)
+        self.assertEqual(len(calls['fable',1]),1)
+        self.assertNotIn(('fable',2),calls)
+        self.assertEqual(calls['opus',1][1][0],['C01'])
+        self.assertEqual(calls['opus',2][0][0],['C02','C03'])
+        self.assertIn('C01 scores',errors[0]['opus'])
+        self.assertIn('거절',errors[0]['fable'])
+        self.assertFalse(errors[1])
+        self.assertEqual(set(rounds[0]['opus']),{'C02','C03'})
+        self.assertEqual(set(rounds[1]['opus']),{'C02','C03'})
+        self.assertEqual(len(rounds[1]['astra']),3)
+        self.assertIn('재시도 1건 중 1건 통과',str(notes))
+        ids,packet=calls['astra',2][1]
+        self.assertEqual(ids,['C02'])
+        self.assertEqual(list(packet['candidates']),ids)
+        self.assertEqual(list(packet['first']),ids)
+        self.assertEqual([list(v) for v in packet['peers']],[ids,ids])
+        for (key,stage),history in calls.items():
+            self.assertLessEqual(len(history),2)
+            for ids,packet in history:
+                self.assertEqual(list(packet['candidates']),ids)
+                if stage==1:
+                    self.assertEqual(set(packet),{'candidates'})
+                else:
+                    self.assertEqual(set(packet['first']),set(ids))
+                    self.assertTrue(all(set(v)<=set(ids) for v in packet['peers']))
+        p.worker(self.folder,'opus',runner=lambda *a:self.fail("duplicate worker"),limit=2)
+        self.assertEqual(len(calls['opus',1]),2)

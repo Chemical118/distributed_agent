@@ -1,0 +1,7 @@
+# Local state is deployed outside this source tree.
+/ag_toy/
+/history/
+/run/
+/diagnostics/
+/latest.md
+/publish.lock

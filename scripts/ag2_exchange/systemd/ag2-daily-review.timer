@@ -1,0 +1,9 @@
+[Unit]
+Description=Four independent AG2 reviewers at midnight in Seoul
+[Timer]
+OnCalendar=*-*-* 00:00:00 Asia/Seoul
+Persistent=true
+AccuracySec=1s
+Unit=ag2-daily-review.service
+[Install]
+WantedBy=timers.target

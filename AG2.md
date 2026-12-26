@@ -71,10 +71,30 @@ Snapshot uses the fork's deterministic partition and reconciliation scripts. Mis
 
 Use `assets` to check available key names, `import-cache KEY` for verified text and the scoped environment helper for an individual service. Never print its return value. Keep the shared VM running. Use `credits` for the local accounting status and `python -B -m ag2_research.resources --root . --help` for the balance accounting example. The additional budget is 200 units across both accounts. The ledger does not query, allocate or shut down a runtime. Verify both accounts and existing sessions independently, and arrange runtime-side timeout and cleanup before admission.
 
+## Shared summaries and the midnight panel
+
+The optional [AG2 exchange](scripts/ag2_exchange/README.md) runs separately from the coordinator queue. It delivers the two teams' approved summaries at 00, 06, 12 and 18 KST. At midnight four reviewers work in detached windows of a dedicated `ag2-daily-YYYYMMDD` tmux session. Each round allows one retry of failed candidates on the same reviewer after 30 seconds. An explicit refusal ends that request. The [operations guide](scripts/ag2_exchange/OPERATIONS.md) describes the independent first round, blinded feedback, partial ballots and local reports.
+
+The supplied user units target Linux, `$HOME/95_genome_research`, Python 3.11+ at `$HOME/.mamba/envs/codex/bin/python`, system tmux and bubblewrap, and locally authenticated `agy`, `codex` and `claude` in `$HOME/.local/bin`. Install from the fork root. This copies a fixed list of source files into `.codex/ag2-exchange` under the workspace and installs user units. It preserves inboxes, run history and reports. Prepare the distributed team's mailbox under its own project as described in the guide.
+
+```bash
+scripts/ag2_exchange/install.sh
+scripts/ag2_exchange/install.sh --check
+systemctl --user daemon-reload
+```
+
+Only enable the timers when the two projects are ready for shared summaries and model calls. Persistent timers can run immediately after missed schedules.
+
+```bash
+systemctl --user enable --now ag2-exchange.timer ag2-daily-review.timer
+systemctl --user list-timers ag2-exchange.timer ag2-daily-review.timer
+```
+
 ## Offline tests
 
 ```bash
 PYTHONPATH=src python -B -m unittest discover -s tests -p 'test_ag2_*.py'
+(cd scripts/ag2_exchange && python -B -m unittest discover -s tests)
 ```
 
-The tests use disposable directories, invented measurements and a fake CLI. The mount check is skipped on machines without user namespaces. No credentials are needed.
+The tests use disposable directories, invented measurements and a fake CLI. The mount check is skipped on machines without user namespaces. The exchange tests use a separate tmux socket and synthetic ballots. No credentials are needed.

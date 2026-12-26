@@ -1,0 +1,9 @@
+[Unit]
+Description=Exchange AG2 summaries every six hours at midnight, 6, 12 and 18 KST
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:00:00 Asia/Seoul
+Persistent=true
+AccuracySec=1s
+Unit=ag2-exchange.service
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=Deliver approved AG2 summaries on this host
+[Service]
+Type=oneshot
+WorkingDirectory=%h/95_genome_research/.codex/ag2-exchange
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStartSec=45s
+ExecStart=/usr/bin/python3 -I -B %h/95_genome_research/.codex/ag2-exchange/exchange.py publish

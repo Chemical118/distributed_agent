@@ -130,11 +130,15 @@ class Panel(unittest.TestCase):
 
     def test_partial_failure(self):
         calls=[]
+        admitted=[]
         threads=[]
         def launch(folder,key):
             def fake(k,request,ids):
-                stage=2 if '"peers"' in request else 1
+                packet=json.loads(request.splitlines()[-1])
+                stage=2 if 'peers' in packet or 'independent' in packet else 1
                 calls.append((key,stage))
+                if 'independent' in packet:
+                    admitted.append((key,packet))
                 if (k,stage) in (('fable',1),('astra',2)):
                     raise cli.ReviewError("simulated failure")
                 if stage==2:
@@ -145,15 +149,21 @@ class Panel(unittest.TestCase):
         with patch.object(p,'GRACE',3),patch.object(p,'RETRY_WAIT',0):
             self.assertEqual(p.daily(self.box,self.midnight,launch=launch,limit=3),"published")
         for t in threads:t.join(3)
-        self.assertEqual(len(calls),9)
+        self.assertEqual(len(calls),10)
         self.assertEqual(calls.count(('fable',1)),2)
         self.assertEqual(calls.count(('astra',2)),2)
-        self.assertNotIn(('fable',2),calls)
+        self.assertEqual(calls.count(('fable',2)),1)
+        self.assertEqual(len(admitted),1)
+        self.assertEqual(admitted[0][0],'fable')
+        self.assertEqual(set(admitted[0][1]),{'independent','candidates'})
+        self.assertEqual(admitted[0][1]['independent'],['C01','C02'])
         self.assertEqual(p.daily(self.box,self.midnight,launch=launch,limit=1),"already_completed")
-        self.assertEqual(len(calls),9)
+        self.assertEqual(len(calls),10)
         self.assertIn("simulated failure",self.output.read_text())
-        self.assertIn("6/8",self.output.read_text())
-        self.assertIn("1차 반영",self.output.read_text())
+        self.assertIn("8/8",self.output.read_text())
+        self.assertIn("1차 반영 2표",self.output.read_text())
+        self.assertIn("2차 합류 2표",self.output.read_text())
+        self.assertIn("2차 단독 제외 0건",self.output.read_text())
         self.assertEqual(self.box.last_review(),"20261227")
         self.assertEqual(self.box.read_review('20261227')[1], self.output.read_text())
         for n in [A,B]:

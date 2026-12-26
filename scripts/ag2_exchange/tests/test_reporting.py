@@ -103,6 +103,58 @@ class AggregationTests(unittest.TestCase):
         self.assertIn("| **90점** (2차) | **65점** (1차) | 2차 단독 제외 | — |", text)
         self.assertIn("| 1/4 | 55.00 | 55.00 | 2위 → 2위 · 유지 |", summary(text, "C02"))
 
+    def test_second_round_admission_is_specific_to_reviewer_and_candidate(self):
+        first = stage(C01=[80, None, 30, None], C02=[80, None, 50, None])
+        second = stage(C01=[90, 100, None, 60], C02=[None, 65, None, 0])
+        second["opus"]["C01"]["fatal"] = True
+        second["opus"]["C02"]["fatal"] = True
+        text = report(first, second, candidates={"C01": candidate(), "C02": candidate()},
+                      joined={"opus": {"C01"}, "astra": ["C02"]})
+        self.assertIn("유효 6/8표 · 1차 반영 3표", text)
+        self.assertIn("2차 합류 2표", text)
+        self.assertIn("2차 단독 제외 2건", text)
+        row = summary(text)
+        self.assertIn("| 3/4 | 60.00 | 67.50 | 2위 → 1위 · 민감 |", row)
+        self.assertIn("Astra 미반영) · 2개 계열 반영", row)
+        self.assertIn("치명적 결함 제기 (Opus)", row)
+        self.assertIn("최고 90점 (Neon) · 최저 30점 (Fable) · 60점 차이", text)
+        other = summary(text, "C02")
+        self.assertIn("| 3/4 | 65.00 | 65.00 | 1위 → 2위 · 민감 |", other)
+        self.assertIn("Opus 미반영) · 3개 계열 반영", other)
+        self.assertNotIn("치명적 결함", other)
+        self.assertIn("최고·최저 차이 30점", other)
+        self.assertIn("Opus · 2차 단독 평가 제외", text)
+
+    def test_admission_cannot_duplicate_or_replace_an_ordinary_vote(self):
+        first = stage(C01=[60, 70, None, None])
+        second = stage(C01=[80, None, 90, None])
+        text = report(first, second, joined={"fable": {"C01"}})
+        self.assertIn("| 3/4 | 80.00 | 80.00 |", summary(text))
+        self.assertIn("유효 3/4표 · 1차 반영 1표", text)
+        self.assertIn("2차 합류 1표", text)
+        self.assertIn("Neon · 2차 반영 · 총점 변화 +20점", text)
+        self.assertIn("Astra · 1차 반영 (2차 없음)", text)
+        self.assertEqual(text, report(first, second, joined={k: ["C01", "C01"] for k in KEYS}))
+
+    def test_recovered_full_ballots_retain_the_original_error(self):
+        text = report(stage(C01=[50,60,70,None]),stage(C01=[51,61,71,81]),
+                      joined={"opus":["C01"]},errors=[{"opus":"응답 형식 오류"},{}])
+        self.assertIn("심사 완료 (2차 합류로 전원 반영)",text)
+        self.assertIn("유효 4/4표",text)
+        self.assertIn("2차 합류 1표",text)
+        self.assertIn("**1차 Opus** 응답 형식 오류",text)
+
+    def test_no_matching_admission_preserves_legacy_report(self):
+        first = stage(C01=[60, 70, 80, None])
+        second = stage(C01=[65, 75, 85, 100])
+        second["opus"]["C01"]["joined"] = True
+        text = report(first, second)
+        self.assertIn("2차 단독 제외 1건", text)
+        self.assertNotIn("2차 합류", text)
+        for joined in (None, {}, {"opus": []}, {"opus": {"C02"}, "neon": {"C01"}}):
+            with self.subTest(joined=joined):
+                self.assertEqual(text, report(first, second, joined=joined))
+
     def test_fifteen_point_boundary_and_independent_flags(self):
         for gap in (14, 15, 16):
             for fatal, missing in product((False, True), repeat=2):
@@ -171,6 +223,22 @@ class AggregationTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_joined_review_shows_missing_first_and_independent_comments(self):
+        second = {"neon": {"C01": review(0, confidence="low", strength="색상표가 있다",
+                                         objection="두 색이 같다", test="다른 별을 본다",
+                                         revision="별도 평가")}}
+        text = report({}, second, joined={"neon": {"C01"}})
+        self.assertIn("| 1/4 | 0.00 | 0.00 | 비교 대상 부족 |", summary(text))
+        self.assertIn("2차 단독 제외 0건", text)
+        self.assertIn("| 합계 (100) | — → 0 |", text)
+        self.assertIn("| 확신도 | — → 낮음 |", text)
+        self.assertIn("| **반영 점수** | **0점** (2차 합류) |", text)
+        self.assertIn("#### Neon · 2차 합류", text)
+        for phrase in ("색상표가 있다", "두 색이 같다", "다른 별을 본다", "별도 평가"):
+            self.assertIn(phrase, text)
+        for phrase in ("총점 변화", "2차 변경 이유", "2차 단독 평가는 집계에서 제외합니다"):
+            self.assertNotIn(phrase, text)
+
     def test_empty_day_keeps_notes_and_errors(self):
         text = report({}, {}, candidates={}, errors=[{"neon": "가상 오류"}, {}],
                       notices=["접수 없음"])

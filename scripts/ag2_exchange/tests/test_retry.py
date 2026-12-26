@@ -176,14 +176,70 @@ class Retry(unittest.TestCase):
         self.assertIn('유효 5/12표',text)
         self.assertIn('1차 반영 3표',text)
 
+    def test_missing_window_can_join_only_at_second_barrier(self):
+        launches=[]
+        packets=[]
+        futures=[]
+        joined={}
+        def fake(key,query,ids):
+            if key=='opus':
+                packets.append(json.loads(query.splitlines()[-1]))
+                if len(packets)==1:
+                    return {'C01':vote(18),'C02':vote(19)}
+            return {cid:vote() for cid in ids}
+        def launch(folder,key):
+            launches.append(key)
+            if key=='opus' and launches.count(key)<=2:
+                raise cli.ReviewError('심사 창 실행 실패')
+            futures.append(pool.submit(p.worker,folder,key,runner=fake,limit=2))
+            return '@42'
+        with ThreadPoolExecutor(max_workers=4) as pool,patch.object(p,'GRACE',3):
+            rounds,errors=p.run_rounds(self.folder,self.candidates,launch=launch,limit=2,joined=joined)
+            for future in futures:future.result(timeout=3)
+        self.assertEqual(launches.count('opus'),3)
+        self.assertNotIn('opus',rounds[0])
+        self.assertIn('opus',errors[0])
+        self.assertEqual([packet['independent'] for packet in packets],[list(self.cards),['C03']])
+        self.assertTrue(all(set(packet)=={'candidates','independent'} for packet in packets))
+        self.assertEqual(joined,{'opus':list(self.cards)})
+        self.assertEqual(rounds[1]['opus']['C01'],vote(18))
+        self.assertFalse(errors[1])
+        # If the receipt no longer matches the assignment, it cannot be counted.
+        path=p.task_path(self.folder,2,'opus')
+        record=p.read(path)
+        del record['joined']
+        path.write_text(p.dump(record))
+        recovered,replay_errors=p.collect_rounds(self.folder,self.cards,[],joined=joined)
+        self.assertNotIn('opus',recovered[1])
+        self.assertEqual(joined,{})
+        self.assertIn('무결성',replay_errors[1]['opus'])
+
+    def test_mixed_revision_and_late_ballot_are_isolated_on_retry(self):
+        feedback={'run':True,'own':{'C01':vote()},'joined':['C02','C03'],
+                  'others':[{'C01':vote(),'C02':vote(11),'C03':vote(9)}]}
+        packets=[]
+        def fake(key,query,ids):
+            packets.append(json.loads(query.splitlines()[-1]))
+            if len(packets)==1:
+                return {'C01':vote(20),'C02':vote(21)}
+            raise cli.ReviewRefusal()
+        record=p.review_stage(self.folder,'opus',2,self.cards,feedback,fake)
+        self.assertEqual(packets[0]['peers'],[{'C01':vote()}])
+        self.assertEqual(packets[0]['independent'],['C02','C03'])
+        self.assertEqual(packets[1],{'candidates':{'C03':self.cards['C03']},'independent':['C03']})
+        self.assertEqual(record['joined'],['C02'])
+        self.assertEqual(set(record['votes']),{'C01','C02'})
+        self.assertTrue(record['attempts'][-1]['refusal'])
+
     def test_two_rounds_isolate_candidates_and_retry_only_once(self):
         calls={}
         launches=[]
         futures=[]
         notes=[]
+        joined={}
         def fake(key,query,ids):
             packet=json.loads(query.splitlines()[-1])
-            stage=2 if 'peers' in packet else 1
+            stage=2 if 'peers' in packet or 'independent' in packet else 1
             history=calls.setdefault((key,stage),[])
             history.append((ids,packet))
             if key=='fable':
@@ -201,18 +257,21 @@ class Retry(unittest.TestCase):
             futures.append(pool.submit(p.worker,folder,key,runner=fake,limit=2))
             return '@1'
         with ThreadPoolExecutor(max_workers=4) as pool,patch.object(p,'GRACE',3):
-            rounds,errors=p.run_rounds(self.folder,self.candidates,launch=launch,limit=2,notices=notes)
+            rounds,errors=p.run_rounds(self.folder,self.candidates,launch=launch,limit=2,
+                                       notices=notes,joined=joined)
             for future in futures:future.result(timeout=3)
         self.assertEqual(launches.count('neon'),2)
         self.assertEqual(len(calls['fable',1]),1)
         self.assertNotIn(('fable',2),calls)
         self.assertEqual(calls['opus',1][1][0],['C01'])
-        self.assertEqual(calls['opus',2][0][0],['C02','C03'])
+        self.assertEqual(calls['opus',2][0][0],['C01','C02','C03'])
+        self.assertEqual(calls['opus',2][0][1]['independent'],['C01'])
+        self.assertEqual(joined,{'opus':['C01']})
         self.assertIn('C01 scores',errors[0]['opus'])
         self.assertIn('거절',errors[0]['fable'])
         self.assertFalse(errors[1])
         self.assertEqual(set(rounds[0]['opus']),{'C02','C03'})
-        self.assertEqual(set(rounds[1]['opus']),{'C02','C03'})
+        self.assertEqual(set(rounds[1]['opus']),{'C01','C02','C03'})
         self.assertEqual(len(rounds[1]['astra']),3)
         self.assertIn('재시도 1건 중 1건 통과',str(notes))
         ids,packet=calls['astra',2][1]
@@ -227,7 +286,14 @@ class Retry(unittest.TestCase):
                 if stage==1:
                     self.assertEqual(set(packet),{'candidates'})
                 else:
-                    self.assertEqual(set(packet['first']),set(ids))
-                    self.assertTrue(all(set(v)<=set(ids) for v in packet['peers']))
+                    existing=set(ids)-set(packet.get('independent',()))
+                    self.assertEqual(set(packet.get('first',{})),existing)
+                    self.assertTrue(all(set(v)<=existing for v in packet.get('peers',())))
+        recovered={}
+        with patch.object(p,'wait_files',side_effect=AssertionError('offline wait')), \
+             patch.object(p,'atomic',side_effect=AssertionError('offline write')):
+            replay=p.collect_rounds(self.folder,self.cards,[],joined=recovered)
+        self.assertEqual(replay,(rounds,errors))
+        self.assertEqual(recovered,joined)
         p.worker(self.folder,'opus',runner=lambda *a:self.fail("duplicate worker"),limit=2)
         self.assertEqual(len(calls['opus',1]),2)

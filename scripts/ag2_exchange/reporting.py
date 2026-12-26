@@ -56,6 +56,10 @@ class _Tally:
     family_count: int
 
     @property
+    def joined(self):
+        return self.counted.keys() - self.first.keys()
+
+    @property
     def spread(self):
         values = self.totals.values()
         return max(values) - min(values) if len(values) >= 2 else None
@@ -77,13 +81,17 @@ class _Tally:
         return " · ".join(flags) or "점수 수렴"
 
 
-def _tally(cid, rounds):
+def _tally(cid, rounds, joined):
     first, second = (
         {k: stage[k][cid] for k in _REVIEWERS if cid in stage.get(k, {})}
         for stage in rounds
     )
-    # 위원의 다른 후보에 대한 1차 심사는 이 후보의 2차를 유효하게 하지 않는다.
-    counted = {k: second.get(k, review) for k, review in first.items()}
+    # 1차가 없으면 이 위원과 후보에 대해 합류가 확인된 2차만 반영한다.
+    counted = {
+        k: second[k] if k in second else first[k]
+        for k in _REVIEWERS
+        if k in first or (k in second and cid in joined.get(k, ()))
+    }
     totals = {k: _total(review) for k, review in counted.items()}
     equal = Fraction(sum(totals.values()), len(totals)) if totals else None
     # Give each represented family one share, even if only one Claude voted.
@@ -125,23 +133,26 @@ def _sensitivity(tallies):
     return labels
 
 
-def _status(tallies, errors, final):
+def _status(tallies, errors, final, joined_count):
     n = len(tallies)
     if not n:
         return "후보 0건 · 심사 대상 없음"
     votes = sum(len(t.counted) for t in tallies.values())
     fallback = sum(len(t.first.keys() - t.second.keys()) for t in tallies.values())
-    excluded = sum(len(t.second.keys() - t.first.keys()) for t in tallies.values())
+    excluded = sum(len(t.second.keys() - t.counted.keys()) for t in tallies.values())
     if not votes:
         state = "유효표 없음 · 집계 불가"
+    elif final and joined_count and votes == 4 * n and not fallback and not errors[1]:
+        state = "심사 완료 (2차 합류로 전원 반영)"
     elif any(errors):
         state = "일부 실패"
     elif votes < 4 * n or fallback:
         state = "일부 누락" if final else "심사 진행 중"
     else:
         state = "심사 완료" if final else "잠정 집계"
+    joins = f"2차 합류 {joined_count}표 · " if joined_count else ""
     return (f"{state} · 후보 {n}건 · 유효 {votes}/{4 * n}표 · "
-            f"1차 반영 {fallback}표 · 2차 단독 제외 {excluded}건")
+            f"1차 반영 {fallback}표 · {joins}2차 단독 제외 {excluded}건")
 
 
 def _summary(tallies, candidates):
@@ -204,7 +215,10 @@ def _score_table(t):
     def counted(key):
         if key not in t.counted:
             return "2차 단독 제외" if key in t.second else "—"
-        stage = "2차" if key in t.second else "1차"
+        if key in t.joined:
+            stage = "2차 합류"
+        else:
+            stage = "2차" if key in t.second else "1차"
         return f"**{t.totals[key]}점** ({stage})"
 
     yield row("원점수 (1차 → 2차)", (v[0] for v in _REVIEWERS.values()))
@@ -222,7 +236,9 @@ def _comments(t, key):
     first, second = t.first.get(key), t.second.get(key)
     if first is None and second is None:
         return
-    if first is None:
+    if key in t.joined:
+        note = "2차 합류 (1차 없음 · 독립 평가)"
+    elif first is None:
         note = "2차 단독 평가 제외 (독립 1차 없음)"
     elif second is None:
         note = "1차 반영 (2차 없음)"
@@ -231,8 +247,9 @@ def _comments(t, key):
         note = f"2차 반영 · 총점 변화 {delta:+d}점" if delta else "2차 반영 · 총점 변화 없음"
     yield f"#### {_REVIEWERS[key][0]} · {note}"
     yield ""
-    if second is not None:
-        yield f"- **2차 변경 이유** {_md(second['revision'])}"
+    if second is not None and "revision" in second:
+        label = "독립 평가 메모" if key in t.joined else "2차 변경 이유"
+        yield f"- **{label}** {_md(second['revision'])}"
     latest = second if second is not None else first
     for field, label in (("strength", "근거"), ("objection", "중요 반론"), ("test", "판별 실험")):
         yield f"- **{label}** {_md(latest[field])}"
@@ -260,15 +277,17 @@ def _detail(cid, candidate, t):
         yield from _comments(t, key)
 
 
-def render(day, slot, candidates, rounds, errors, notices, *, final=True) -> str:
-    """입력만 사용한다. final은 보고 단계만 바꾸며 집계 규칙은 동일하다."""
-    tallies = {cid: _tally(cid, rounds) for cid in sorted(candidates)}
+def render(day, slot, candidates, rounds, errors, notices, *, final=True, joined=None) -> str:
+    """joined는 위원별로 2차 독립 평가 합류가 확인된 후보 ID 모음이다. final은 보고 단계만 바꾼다."""
+    joined = joined or {}
+    tallies = {cid: _tally(cid, rounds, joined) for cid in sorted(candidates)}
+    joined_count = sum(len(t.joined) for t in tallies.values())
     lines = [
         f"# AG2 독립 심사 보고서 · {_md(day)}",
         "",
         f"**{'최종본' if final else '중간본'}** · 공유 시각 {_md(slot)} (한국 시간)",
         "",
-        f"**심사 상태** {_status(tallies, errors, final)}",
+        f"**심사 상태** {_status(tallies, errors, final, joined_count)}",
         "",
     ]
     if notices:
@@ -288,10 +307,14 @@ def render(day, slot, candidates, rounds, errors, notices, *, final=True) -> str
     lines.extend(_summary(tallies, candidates))
     lines.extend(["## 심사위원과 반영 기준", ""])
     lines.extend(f"- **{name}** {model}" for name, model in _REVIEWERS.values())
+    rule = "2차가 없으면 1차를 쓰고 2차 단독 평가는 집계에서 제외합니다."
+    if joined_count:
+        rule = ("2차가 없으면 1차를 씁니다. 1차가 없는 경우에는 해당 후보에 대해 2차 합류가 승인된 "
+                "위원이 다른 위원의 점수를 보지 않고 제출한 독립 평가만 반영합니다.")
     lines.extend([
         "",
         "후보별로 독립 1차가 있는 위원의 2차를 우선 반영합니다. "
-        "2차가 없으면 1차를 쓰고 2차 단독 평가는 집계에서 제외합니다. "
+        f"{rule} "
         "원점수 표는 1차 → 2차 순서이며 —는 값이 없다는 뜻입니다.",
         "",
     ])

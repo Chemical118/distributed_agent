@@ -2,6 +2,7 @@
 """Daily local review. Use the KST start date, preserve results, never start a research thread."""
 from __future__ import annotations
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import datetime as dt
 import fcntl
@@ -109,10 +110,42 @@ def instructions_for(cards,feedback):
     return prompt(cards,own,[v for v in peers if v],joined=joined)
 
 def review_stage(folder,key,stage,cards,feedback,runner):
-    """At most one new call for failed IDs, with no change of reviewer or effort."""
+    """A first-round refusal gets one independent assignment at the second barrier."""
+    if stage!=2 or not feedback.get('after_refusal'):
+        return review_batch(folder,key,stage,cards,feedback,runner)
+
+    independent={cid:cards[cid] for cid in feedback['joined']}
+    revisions={cid:cards[cid] for cid in feedback['own']}
+    if not independent or set(independent) & set(revisions):
+        raise ValueError('invalid independent assignment')
+    def assess_once():
+        blind_feedback={'joined':list(independent),'own':{},'others':[]}
+        return review_batch(folder,key,stage,independent,blind_feedback,runner,one_shot=True)
+    if not revisions:
+        return assess_once()
+
+    # Distinct fresh CLI contexts. An error in one batch cannot erase the other.
+    # Keep both inside the existing round deadline, even if a revision needs a retry.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending=pool.submit(assess_once)
+        normal=review_batch(folder,key,stage,revisions,feedback,runner)
+        late=pending.result()
+    record={'attempts':normal['attempts']+late['attempts']}
+    votes={**normal.get('votes',{}),**late.get('votes',{})}
+    if votes:
+        record.update(votes=votes,joined=list(late.get('votes',{})))
+    errors=[f"{label} {part['error']}" for label,part in [('재평가',normal),('2차 합류',late)]
+            if 'error' in part]
+    if errors:
+        record['error']=' · '.join(errors)
+    return record
+
+def review_batch(folder,key,stage,cards,feedback,runner,*,one_shot=False):
+    """Ordinary errors permit one retry. Refusals always end the current batch."""
     votes={}
     attempts=[]
-    for number in (1,2):
+    max_attempts=1 if one_shot else 2
+    for number in range(1,max_attempts+1):
         pending={cid:c for cid,c in cards.items() if cid not in votes}
         if number==2:
             print(f'{key} · {stage}차 · {len(pending)}건 재시도 대기',flush=True)
@@ -120,6 +153,8 @@ def review_stage(folder,key,stage,cards,feedback,runner):
             if (folder/'finished.json').exists() or (stage==1 and (folder/f'feedback-{key}.json').exists()):
                 break
         attempt={'ids':list(pending),'started':stamp(now())}
+        if one_shot:
+            attempt['after_refusal']=True
         attempts.append(attempt)
         try:
             result=runner(key,instructions_for(pending,feedback),list(pending))
@@ -197,7 +232,7 @@ def start_window(folder,key):
         raise ReviewError('tmux 전용 창 생성 실패')
     return p.stdout.strip()
 
-def results(folder,stage,expected,limit,notices,*,admissions=None):
+def results(folder,stage,expected,limit,notices,*,admissions=None,after_refusal=()):
     paths=[task_path(folder,stage,k) for k in expected]
     late=({p for p in paths if not p.is_file()} if limit is None
           else set(wait_files(folder,paths,stage_budget(limit))))
@@ -209,10 +244,22 @@ def results(folder,stage,expected,limit,notices,*,admissions=None):
         try:
             record=read(p)
             attempts=record.get('attempts',[])
-            if len(attempts)==2:
-                first,retry=attempts
+            ordinary=[a for a in attempts if not a.get('after_refusal')]
+            if len(ordinary)==2:
+                first,retry=ordinary
                 note=(f"{stage}차 {k.capitalize()} · {first['error']} · "
                       f"재시도 {len(retry['ids'])}건 중 {len(retry['accepted'])}건 통과")
+                if note not in notices:
+                    notices.append(note)
+            if stage==2 and k in after_refusal:
+                separate=[a for a in attempts if a.get('after_refusal')]
+                assigned=set(admissions[k])
+                if (len(separate)!=1 or set(separate[0]['ids'])!=assigned
+                        or any(assigned.intersection(a['ids']) for a in ordinary)
+                        or set(separate[0]['accepted'])!=set(record.get('joined',()))):
+                    raise ValueError('unverified independent assessment')
+                note=(f"{k.capitalize()} · 1차 거절 후 2차 독립 평가 {len(assigned)}건 중 "
+                      f"{len(separate[0]['accepted'])}건 통과")
                 if note not in notices:
                     notices.append(note)
             if 'error' in record:
@@ -268,35 +315,36 @@ def run_rounds(folder,candidates,launch=start_window,limit=ROUND_LIMIT,notices=N
 def late_candidates(folder,key,cards,first,errors):
     """Only recorded failures qualify. An absent or corrupt record cannot authorize a vote."""
     if key not in errors:
-        return [],False
+        return [],None
     try:
         record=read(task_path(folder,1,key))
         if record.get('error')!=errors[key]:
-            return [],False
+            return [],None
         missing=[cid for cid in cards if cid not in first.get(key,{})]
         if record.get('launch_failed') and not record.get('refusal'):
-            return missing,True
+            return missing,'window'
         if (record.get('model'),record.get('effort'))!=MODELS[key][1:]:
-            return [],False
+            return [],None
         attempts=record.get('attempts',[])
-        if not attempts or any(a.get('refusal') for a in attempts):
-            return [],False
+        if not attempts or any(a.get('refusal') for a in attempts[:-1]):
+            return [],None
         if set(attempts[-1]['ids'])-set(attempts[-1]['accepted'])!=set(missing):
-            return [],False
-        return missing,False
+            return [],None
+        return missing,'refusal' if attempts[-1].get('refusal') else 'error'
     except (ValueError,TypeError,KeyError,OSError,AttributeError):
-        return [],False
+        return [],None
 
 def collect_rounds(folder,cards,notices,*,limit=None,joined=None,launch=None):
     """Without a live deadline, read existing ballots only. Never wake a reviewer."""
     first,e1=results(folder,1,{k:cards for k in MODELS},limit,notices)
     second_ids={}
     admissions={}
+    after_refusal=set()
     # Barrier: all first ballots finish or time out before any feedback is released.
     for key in MODELS:
         others=[v for k,v in first.items() if k!=key]
         own={cid:v for cid,v in first.get(key,{}).items() if any(cid in peer for peer in others)}
-        missing,reopen=late_candidates(folder,key,cards,first,e1)
+        missing,reason=late_candidates(folder,key,cards,first,e1)
         path=folder/f'feedback-{key}.json'
         if limit is not None and not path.exists():
             data={'run':False}
@@ -305,20 +353,25 @@ def collect_rounds(folder,cards,notices,*,limit=None,joined=None,launch=None):
                 peers=[v for v in peers if v]
                 secrets.SystemRandom().shuffle(peers)
                 data={'run':True,'own':own,'others':peers,'joined':missing}
+                if reason=='refusal':
+                    data['after_refusal']=True
             atomic(path,dump(data))
         # A late score requires an explicit blind assignment and a matching receipt.
         if missing and path.is_file():
             try:
                 request=read(path)
                 if (request['run'] and request.get('joined')==missing
+                        and request.get('after_refusal',False)==(reason=='refusal')
                         and set(request['own'])==set(own)
                         and all(set(peer)<=set(own) for peer in request['others'])):
                     admissions[key]=missing
+                    if reason=='refusal':
+                        after_refusal.add(key)
             except (ValueError,TypeError,KeyError,OSError,AttributeError):
                 pass
         if own or key in admissions:
             second_ids[key]=set(own).union(admissions.get(key,()))
-        if reopen and key in admissions and launch is not None:
+        if reason=='window' and key in admissions and launch is not None:
             target=task_path(folder,2,key)
             if not target.exists() and not target.with_suffix('.started').exists():
                 try:
@@ -327,7 +380,7 @@ def collect_rounds(folder,cards,notices,*,limit=None,joined=None,launch=None):
                 except (OSError,subprocess.SubprocessError,ReviewError):
                     if not target.exists() and not target.with_suffix('.started').exists():
                         atomic(target,dump({'error':'2차 심사 창 실행 실패'}))
-    second,e2=results(folder,2,second_ids,limit,notices,admissions=admissions)
+    second,e2=results(folder,2,second_ids,limit,notices,admissions=admissions,after_refusal=after_refusal)
     if joined is not None:
         joined.clear()
         for key,ids in admissions.items():

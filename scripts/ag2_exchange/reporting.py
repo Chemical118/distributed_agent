@@ -54,6 +54,7 @@ class _Tally:
     equal: Fraction | None
     family: Fraction | None
     family_count: int
+    weights: dict[str, Fraction]
 
     @property
     def joined(self):
@@ -95,13 +96,11 @@ def _tally(cid, rounds, joined):
     totals = {k: _total(review) for k, review in counted.items()}
     equal = Fraction(sum(totals.values()), len(totals)) if totals else None
     # Give each represented family one share, even if only one Claude voted.
-    means = []
-    for group in _FAMILIES:
-        scores = [totals[k] for k in group if k in totals]
-        if scores:
-            means.append(Fraction(sum(scores), len(scores)))
-    family = sum(means) / len(means) if means else None
-    return _Tally(first, second, counted, totals, equal, family, len(means))
+    groups = [[key for key in group if key in totals] for group in _FAMILIES]
+    present = [group for group in groups if group]
+    weights = {k: Fraction(1, len(present) * len(group)) for group in present for k in group}
+    family = sum(totals[k] * weight for k, weight in weights.items()) if weights else None
+    return _Tally(first, second, counted, totals, equal, family, len(present), weights)
 
 
 def _mean(value):
@@ -229,6 +228,7 @@ def _score_table(t):
     yield row("확신도", (pair(k, lambda r: _CONFIDENCE[r["confidence"]]) for k in _REVIEWERS))
     yield row("치명적 결함", (pair(k, lambda r: "제기" if r["fatal"] else "없음") for k in _REVIEWERS))
     yield row("**반영 점수**", (counted(k) for k in _REVIEWERS))
+    yield row("계열별 평균 가중치", (str(t.weights.get(k, "—")) for k in _REVIEWERS))
     yield ""
 
 

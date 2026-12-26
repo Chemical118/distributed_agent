@@ -231,6 +231,76 @@ class Retry(unittest.TestCase):
         self.assertEqual(set(record['votes']),{'C01','C02'})
         self.assertTrue(record['attempts'][-1]['refusal'])
 
+    def test_only_one_separate_call_after_refusal_even_on_transport_error(self):
+        feedback={'run':True,'own':{},'joined':list(self.cards),'others':[],'after_refusal':True}
+        calls=[]
+        def fake(key,query,ids):
+            calls.append(json.loads(query.splitlines()[-1]))
+            raise cli.ReviewError('서버 오류 (502)')
+        record=p.review_stage(self.folder,'opus',2,self.cards,feedback,fake)
+        self.assertEqual(calls,[{'candidates':self.cards,'independent':list(self.cards)}])
+        self.assertTrue(record['attempts'][0]['after_refusal'])
+        self.assertNotIn('votes',record)
+
+    def test_partial_refusal_has_its_own_context_and_does_not_block_revisions(self):
+        calls={'revisions':[],'independent':[]}
+        feedback={'run':True,'own':{'C01':vote(),'C02':vote()},'others':[{'C01':vote(7),'C02':vote(9)}],
+                  'joined':['C03'],'after_refusal':True}
+        def fake(key,query,ids):
+            packet=json.loads(query.splitlines()[-1])
+            if 'independent' in packet:
+                calls['independent'].append(packet)
+                raise cli.ReviewRefusal()
+            calls['revisions'].append(packet)
+            if len(calls['revisions'])==1:
+                return {'C01':vote(11)}
+            return {'C02':vote(12)}
+        record=p.review_stage(self.folder,'opus',2,self.cards,feedback,fake)
+        self.assertEqual(calls['independent'],[{'candidates':{'C03':self.cards['C03']},'independent':['C03']}])
+        self.assertEqual([list(a['candidates']) for a in calls['revisions']],[['C01','C02'],['C02']])
+        self.assertNotIn('C03',str(calls['revisions']))
+        self.assertEqual(record['votes'],{'C01':vote(11),'C02':vote(12)})
+        self.assertEqual(record['joined'],[])
+        self.assertIn('거절',record['error'])
+        self.assertEqual(sum(a.get('after_refusal',False) for a in record['attempts']),1)
+        _,model,effort=cli.MODELS['opus']
+        p.task_path(self.folder,2,'opus').write_text(p.dump(dict(record,model=model,effort=effort)))
+        notes=[]
+        scores,errors=p.results(self.folder,2,{'opus':self.cards},None,notes,
+                                admissions={'opus':['C03']},after_refusal={'opus'})
+        self.assertEqual(scores['opus'],record['votes'])
+        self.assertIn('거절',errors['opus'])
+        self.assertIn('재시도 1건 중 1건 통과',str(notes))
+        self.assertIn('2차 독립 평가 1건 중 0건 통과',str(notes))
+
+    def test_second_round_partial_refusal_keeps_only_verified_new_votes(self):
+        feedback={'run':True,'own':{'C01':vote(19)},'others':[{'C01':vote(8)}],
+                  'joined':['C02','C03'],'after_refusal':True}
+        def fake(key,query,ids):
+            if ids==['C01']:
+                return {'C01':vote(21)}
+            if ids!=['C02','C03']:
+                raise AssertionError('unexpected request')
+            return {'C02':vote(12),'C03':vote(26)}
+        record=p.review_stage(self.folder,'opus',2,self.cards,feedback,fake)
+        self.assertEqual(record['joined'],['C02'])
+        self.assertEqual(set(record['votes']),{'C01','C02'})
+        self.assertEqual(len(record['attempts']),2)
+        _,model,effort=cli.MODELS['opus']
+        path=p.task_path(self.folder,2,'opus')
+        record.update(model=model,effort=effort)
+        path.write_text(p.dump(record))
+        def read_scores():
+            return p.results(self.folder,2,{'opus':self.cards},None,[],
+                             admissions={'opus':['C02','C03']},after_refusal={'opus'})
+        self.assertEqual(read_scores()[0]['opus'],record['votes'])
+        # The independent assignment must be logged exactly once.
+        record['attempts'].append(record['attempts'][-1])
+        path.write_text(p.dump(record))
+        scores,errors=read_scores()
+        self.assertNotIn('opus',scores)
+        self.assertIn('무결성',errors['opus'])
+
     def test_two_rounds_isolate_candidates_and_retry_only_once(self):
         calls={}
         launches=[]
@@ -262,14 +332,17 @@ class Retry(unittest.TestCase):
             for future in futures:future.result(timeout=3)
         self.assertEqual(launches.count('neon'),2)
         self.assertEqual(len(calls['fable',1]),1)
-        self.assertNotIn(('fable',2),calls)
+        self.assertEqual(len(calls['fable',2]),1)
+        self.assertEqual(calls['fable',2][0][1],{'independent':list(self.cards),'candidates':self.cards})
         self.assertEqual(calls['opus',1][1][0],['C01'])
         self.assertEqual(calls['opus',2][0][0],['C01','C02','C03'])
         self.assertEqual(calls['opus',2][0][1]['independent'],['C01'])
         self.assertEqual(joined,{'opus':['C01']})
         self.assertIn('C01 scores',errors[0]['opus'])
         self.assertIn('거절',errors[0]['fable'])
-        self.assertFalse(errors[1])
+        self.assertEqual(set(errors[1]),{'fable'})
+        self.assertIn('거절',errors[1]['fable'])
+        self.assertNotIn('fable',rounds[1])
         self.assertEqual(set(rounds[0]['opus']),{'C02','C03'})
         self.assertEqual(set(rounds[1]['opus']),{'C01','C02','C03'})
         self.assertEqual(len(rounds[1]['astra']),3)

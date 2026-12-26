@@ -1,5 +1,6 @@
 import datetime as dt
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 from pathlib import Path
@@ -169,6 +170,82 @@ class Panel(unittest.TestCase):
         for n in [A,B]:
             self.box.ack(n,'20261227T0000')
             self.assertEqual(self.box.wait(n),'review 20261227')
+
+    def _refusal_day(self,refuser,*,refuse_again):
+        # First-round votes tie. Only the final ballots distinguish the candidates.
+        totals={'C01':dict(neon=78,astra=80,fable=56,opus=60),
+                'C02':dict(neon=60,astra=66,fable=68,opus=70)}
+        folder=self.box.base/'run/20261227'
+        calls={key:[] for key in cli.MODELS}
+        futures=[]
+
+        def fake(key,request,ids):
+            packet=json.loads(request.splitlines()[-1])
+            ready=all(p.task_path(folder,1,k).is_file() for k in cli.MODELS)
+            calls[key].append((ready,ids,packet))
+            first=len(calls[key])==1
+            if key==refuser and (first or refuse_again):
+                raise cli.ReviewRefusal()
+            if first:
+                return {cid:vote() for cid in ids}
+            # The six fixed criteria in vote() contribute 55 points.
+            return {cid:vote(totals[cid][key]-55) for cid in ids}
+
+        def launch(folder,key):
+            futures.append(pool.submit(p.worker,folder,key,runner=fake,limit=2))
+            return 'x'
+
+        with ThreadPoolExecutor(max_workers=4) as pool, \
+             patch.object(p,'GRACE',3),patch.object(p,'RETRY_WAIT',0):
+            self.assertEqual(p.daily(self.box,self.midnight,launch=launch,limit=3),'published')
+            for future in futures:future.result(timeout=3)
+
+        self.assertEqual(len(futures),4)
+        # Exactly one call per reviewer on each side of the first-round barrier.
+        for key,history in calls.items():
+            self.assertEqual([ready for ready,_,_ in history],[False,True],key)
+        ids=list(totals)
+        cards=p.read(folder/'blind.json')
+        self.assertEqual(list(cards),ids)
+        self.assertEqual(calls[refuser],[
+            (False,ids,{'candidates':cards}),
+            (True,ids,{'candidates':cards,'independent':ids})])
+        first=p.read(p.task_path(folder,1,refuser))
+        second=p.read(p.task_path(folder,2,refuser))
+        self.assertTrue(first['attempts'][0]['refusal'])
+        accepted=[] if refuse_again else ids
+        self.assertEqual([a['accepted'] for a in second['attempts']],[accepted])
+        self.assertEqual(second.get('joined',[]),accepted)
+        report=self.output.read_text()
+        if refuse_again:
+            self.assertTrue(second['attempts'][0]['refusal'])
+            self.assertIn('유효 6/8표',report)
+        else:
+            self.assertIn('유효 8/8표',report)
+            self.assertIn('2차 합류 2표',report)
+
+        def forbidden(*args):self.fail('published day launched another worker')
+        with patch.object(p,'atomic',side_effect=AssertionError('published day rewritten')):
+            self.assertEqual(p.daily(self.box,self.midnight,launch=forbidden,limit=1),'already_completed')
+        self.assertEqual(self.box.read_review('20261227')[1],report)
+        return {cid:next(line for line in report.splitlines() if line.startswith(f'| {cid} · '))
+                for cid in ids}
+
+    def test_refusal_then_independent_vote_counts_once(self):
+        rows=self._refusal_day('neon',refuse_again=False)
+        self.assertIn('| 4/4 | 68.50 | 72.00 | 1위 → 1위 · 유지 |',rows['C01'])
+        self.assertIn('| 4/4 | 66.00 | 65.00 | 2위 → 2위 · 유지 |',rows['C02'])
+
+    def test_neon_refuses_twice_remaining_families_reverse_ranks(self):
+        rows=self._refusal_day('neon',refuse_again=True)
+        # Astra and the Fable/Opus mean each have half the family weight.
+        self.assertIn('| 3/4 | 65.33 | 69.00 | 2위 → 1위 · 민감 |',rows['C01'])
+        self.assertIn('| 3/4 | 68.00 | 67.50 | 1위 → 2위 · 민감 |',rows['C02'])
+
+    def test_opus_refuses_twice_fable_keeps_full_family_weight(self):
+        rows=self._refusal_day('opus',refuse_again=True)
+        self.assertIn('| 3/4 | 71.33 | 71.33 | 1위 → 1위 · 유지 |',rows['C01'])
+        self.assertIn('| 3/4 | 64.67 | 64.67 | 2위 → 2위 · 유지 |',rows['C02'])
 
     def test_four_tmux_windows_isolated(self):
         # Only a separate tmux socket and fake, fixed responses. No CLI in this fixture.

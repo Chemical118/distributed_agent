@@ -61,6 +61,17 @@ def summary(text, cid="C01"):
 
 
 class AggregationTests(unittest.TestCase):
+    def test_effective_weights_follow_the_valid_reviewers(self):
+        for scores, weights in [
+            ([61, 63, 55, 70], "1/3 | 1/3 | 1/6 | 1/6"),
+            ([61, 63, 55, None], "1/3 | 1/3 | 1/3 | —"),
+            ([None, 63, 55, 70], "— | 1/2 | 1/4 | 1/4"),
+            ([61, 63, None, None], "1/2 | 1/2 | — | —"),
+            ([None, None, 0, None], "— | — | 1 | —"),
+        ]:
+            with self.subTest(scores=scores):
+                self.assertIn(f"| 계열별 평균 가중치 | {weights} |", report(stage(C01=scores), {}))
+
     def test_all_round_presence_combinations(self):
         # 위원별 미제출, 1차만, 2차만, 양쪽 제출을 모두 조합한다.
         initial = (0, 33, 67, 92)

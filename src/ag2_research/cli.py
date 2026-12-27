@@ -28,7 +28,7 @@ def configure(parser):
     init.add_argument("--revision", help="full fork commit, default current checkout HEAD")
     upgrade = commands.add_parser("upgrade-policy", help="upgrade the pinned role policy")
     upgrade.add_argument("--from-revision", required=True)
-    upgrade.add_argument("--live", action="store_true", help="verified v2 or v3 to v4 migration, preserving active work")
+    upgrade.add_argument("--live", action="store_true", help="verified v2, v3 or v4 to v5 migration, preserving active work")
     commands.add_parser("model-orders", help="show recorded user orders and current model routes")
     cmd = commands.add_parser("model-order", help="record one authorized JSON route change for new work")
     cmd.add_argument("file", help="local JSON file with id, effective_kst and routes")
@@ -38,6 +38,9 @@ def configure(parser):
     commands.add_parser("credits", help="show recorded Colab budget, no network access")
     commands.add_parser("import-cache").add_argument("key")
     commands.add_parser("add", help="read a JSON array under root").add_argument("file")
+    hold = commands.add_parser("hold", help="exclude queued jobs from dispatch and record the reason")
+    hold.add_argument("ids", metavar="ID", nargs="+")
+    hold.add_argument("--reason", required=True, help="reason recorded for each new hold")
     claim = commands.add_parser("claim", help="reserve ready jobs and print native spawn packets")
     claim.add_argument("--count", type=int, default=1)
     claim.add_argument("--id")
@@ -106,6 +109,8 @@ def _dispatch(args):
         return seed(queue)
     if op == "add":
         return queue.add(json.loads(inside(root, args.file).read_text()))
+    if op == "hold":
+        return queue.hold(args.ids, args.reason)
     if op == "claim":
         return queue.claim(args.count, args.id)
     if op == "bind":

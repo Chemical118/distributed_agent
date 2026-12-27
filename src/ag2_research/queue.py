@@ -187,7 +187,7 @@ class Queue:
     def historic_seed_ids(self) -> set[str]:
         """Never replace an assignment issued under an older policy, including failures."""
         with self._transaction() as db:
-            if not db.execute("SELECT 1 FROM meta WHERE key IN ('v1_revision','v2_revision','v3_revision')").fetchone():
+            if not db.execute("SELECT 1 FROM meta WHERE key IN ('v1_revision','v2_revision','v3_revision','v4_revision')").fetchone():
                 return set()
             return {row[0] for row in db.execute("SELECT id FROM tasks")}
 
@@ -213,6 +213,39 @@ class Queue:
                 added.append(job["id"])
         return {"added": added, "total_submitted": len(jobs)}
 
+    def hold(self, job_ids: list[str], reason: str) -> dict:
+        """Hold a batch under the same write lock as claim, preserving earlier holds."""
+        if not isinstance(job_ids, list) or not job_ids:
+            raise ValueError("expected a nonempty list of task IDs")
+        jobs = dict.fromkeys(identity(job) for job in job_ids)
+        reason = _text(reason, "hold reason")
+        held, already_held = [], []
+        with self._transaction(write=True) as db:
+            # Install on first use, in the same transaction even for existing queues.
+            db.execute("""CREATE TABLE IF NOT EXISTS task_holds(
+                task TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id),
+                reason TEXT NOT NULL, held_at INTEGER NOT NULL
+            )""")
+            now = _now()
+            for job in jobs:
+                changed = db.execute(
+                    "UPDATE tasks SET state='held' WHERE id=? AND state='queued'", (job,)
+                )
+                if changed.rowcount == 1:
+                    db.execute(
+                        "INSERT INTO task_holds(task,reason,held_at) VALUES(?,?,?) ON CONFLICT(task) DO NOTHING",
+                        (job, reason, now),
+                    )
+                    held.append(job)
+                    continue
+                row = db.execute("SELECT state FROM tasks WHERE id=?", (job,)).fetchone()
+                if not row:
+                    raise ValueError(f"unknown task: {job}")
+                if row["state"] != "held":
+                    raise ValueError(f"cannot hold {job}: state is {row['state']}")
+                already_held.append(job)
+        return {"held": held, "already_held": already_held}
+
     def record_order(self, order: dict) -> dict:
         with self._transaction(write=True) as db:
             return model_orders.record(db, order)
@@ -235,6 +268,10 @@ class Queue:
             active = Counter(
                 ROLES[json.loads(r["spec"])["role"]][0] for r in rows if r["state"] == "active"
             )
+            # A partial restore must not make an explicitly held job dispatchable.
+            held = set()
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_holds'").fetchone():
+                held = {r[0] for r in db.execute("SELECT task FROM task_holds")}
             # Keep the order of retries and then arrival within each pass.
             # Fill each role's target before lending its unused slots.
             remaining = min(count, LIMIT - sum(active.values()))
@@ -242,7 +279,7 @@ class Queue:
                 return []
             preferred, overflow = [], []
             for row in rows:
-                if row["state"] != "queued" or (job_id and job_id != row["id"]):
+                if row["state"] != "queued" or row["id"] in held or (job_id and job_id != row["id"]):
                     continue
                 spec = json.loads(row["spec"])
                 if not set(spec["after"]) <= completed:
@@ -426,6 +463,13 @@ class Queue:
                 json_extract(spec,'$.role') role, json_extract(spec,'$.track') track,
                 json_extract(result,'$.summary') summary FROM tasks ORDER BY rowid""")
             ]
+            held = {j["id"]: j for j in jobs if j["state"] == "held"}
+            if held and db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_holds'"
+            ).fetchone():
+                for task, reason, held_at in db.execute("SELECT task,reason,held_at FROM task_holds"):
+                    if task in held:
+                        held[task].update(hold_reason=reason, held_at=held_at)
             history = [dict(r) for r in db.execute("SELECT * FROM attempts ORDER BY rowid")]
             last = db.execute("SELECT value FROM meta WHERE key='last_report'").fetchone()
             return {

@@ -1,4 +1,4 @@
-"""Offline workspace install, durable model settings and v4 research policy."""
+"""Offline workspace install, durable model settings and v5 research policy."""
 import json
 import os
 from pathlib import Path

@@ -180,6 +180,29 @@ class UpgradeTests(unittest.TestCase):
             upgrade(self.root, OLD, NEW, PRIOR, live=True)
         self.assertEqual(self.jobs.status(), self.before)
 
+    def test_live_v4_preserves_claims_history_and_existing_model_orders(self):
+        previous = {**profile(), "schema": 4}
+        self.install_profile(json.dumps(previous).encode())
+        with patch("ag2_research.queue.profile", return_value=previous):
+            item = self.jobs.claim()[0]
+        self.jobs.bind(item["ticket"], "still-running")
+        self.jobs.record_order({"id": "stable", "effective_kst": "2026-12-27T20:00:00+09:00",
+                                "routes": {"analysis": [["gpt-6.3-astra", "high"]]}})
+        orders = self.jobs.orders()
+        before = self.contents()
+        result = self.migrate(live=True)
+        self.assertEqual(self.jobs.orders(), orders)
+        self.assertEqual(self.contents()["meta"]["v4_revision"], OLD)
+        self.assertEqual(self.contents()["tasks"], before["tasks"])
+        self.assertEqual(self.contents()["attempts"], before["attempts"])
+        self.assertEqual(self.contents(Path(result["backup"]) / "jobs.sqlite3"), before)
+        self.assertFalse(self.migrate(live=True)["changed"])
+
+    def test_live_v4_rejects_modified_policy(self):
+        self.install_profile(json.dumps({**profile(), "schema": 4, "parallel_limit": 18}).encode())
+        with self.assertRaisesRegex(ValueError, "unchanged v4"):
+            self.migrate(live=True)
+
     def test_live_v3_preserves_tickets_history_and_prior_migrations(self):
         retry, fresh = self.active_v3()
         legacy = {
@@ -222,7 +245,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(self.guide.read_bytes(), self.new_guide)
         self.assertEqual(self.cfg.read_bytes(), self.new_profile)
         current = json.loads(self.new_profile)
-        self.assertEqual(current.pop("schema"), 4)
+        self.assertEqual(current.pop("schema"), 5)
         self.assertCountEqual(
             current.pop("contribution_tracks"),
             ["discovery", "model", "method", "interpretation", "resource"],

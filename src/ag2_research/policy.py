@@ -160,7 +160,7 @@ def _role_profile(role: str) -> dict:
 
 def profile() -> dict:
     return {
-        "schema": 4,
+        "schema": 5,
         "main": MAIN,
         "parallel_limit": LIMIT,
         "pools": POOL,

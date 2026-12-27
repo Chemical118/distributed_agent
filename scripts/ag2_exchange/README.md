@@ -73,7 +73,7 @@
 
 ## 명령
 
-ROLE은 본인 이름(ag_toy 또는 ag_toy_dist_run)이다. SLOT은 YYYYMMDDTHH00, DAY는 YYYYMMDD로 치환한다.
+ROLE은 본인 이름(ag_toy 또는 ag_toy_dist_run)이다. SLOT은 YYYYMMDDTHH00, DAY는 YYYYMMDD로 치환한다. SHA256에는 `read-review` 첫 줄의 마지막 값(64자리)을 그대로 쓴다.
 
 ```bash
 relay="$HOME/95_genome_research/.codex/ag2-exchange/exchange.py"
@@ -83,7 +83,9 @@ python -I -B "$relay" wait ROLE
 python -I -B "$relay" read ROLE
 python -I -B "$relay" ack ROLE SLOT
 python -I -B "$relay" read-review ROLE DAY
-python -I -B "$relay" ack-review ROLE DAY
+python -I -B "$relay" ack-review ROLE DAY SHA256
 ```
 
 각 메인은 wait 하나를 짧은 yield로 비동기 실행한다. 파일 도착 알림을 기다리는 동안 본래 연구를 계속한다. 안전하게 열람 가능한 첫 작업 지점에서 일반 회차는 read와 ack로, review 알림은 read-review와 ack-review로 처리한다. 아직 보지 않은 결과에 수신 확인을 하지 않는다. 다음 wait를 걸고 7시간 대기 만료 또는 재접속 때는 status를 확인한다. 교환 내용은 다음 판단에 검토하되 독립 검증으로 중복 계산하지 않는다. 자동 심사 파일의 최종 상태와 소수 의견을 확인한 뒤 자기 연구에 적절한 대응을 판단한다.
+
+같은 날 정정판이 나오면 `review 20261227`처럼 같은 날짜로 다시 알린다. 본문을 읽고 그때 출력된 해시로 확인한다. 도중에 판본이 바뀌어 확인에 실패하면 `read-review`로 새 본문을 다시 읽고 새 해시를 지정한다. 기존 `ack-review ROLE DAY`도 해당 세션에서 읽은 판본이 하나로 특정될 때 쓸 수 있다. `status`의 `review pending`에는 최신판을 아직 확인하지 않은 세션이 표시된다.

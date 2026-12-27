@@ -1,4 +1,4 @@
-"""Explicit policy upgrades. Unchanged v2 and v3 projects can migrate live."""
+"""Explicit policy upgrades. Unchanged v2, v3 and v4 projects can migrate live."""
 
 from __future__ import annotations
 
@@ -65,16 +65,19 @@ def _unique_fields(pairs: list[tuple]) -> dict:
 def _source_version(original: bytes, live: bool) -> int:
     prior = json.loads(original, object_pairs_hook=_unique_fields)
     version = prior.get("schema") if isinstance(prior, dict) else None
-    if type(version) is not int or version not in (1, 2, 3):
+    if type(version) is not int or version not in (1, 2, 3, 4):
         raise ValueError("unknown project policy")
     # Canonical JSON distinguishes booleans, integers and floats even when
     # Python considers them equal. The database also pins the original bytes.
     policy = encode(prior)
-    if version == 3:
+    if version == 4:
+        if policy != encode({**profile(), "schema": 4}):
+            raise ValueError("expected the unchanged v4 profile")
+    elif version == 3:
         if policy != encode(_v3_profile()):
             raise ValueError("expected the unchanged v3 profile")
     elif live and (version != 2 or policy != encode(_v2_profile())):
-        raise ValueError("live migration requires the unchanged v2 or v3 profile")
+        raise ValueError("live migration requires the unchanged v2, v3 or v4 profile")
     return version
 
 

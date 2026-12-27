@@ -62,7 +62,7 @@ def install(check=False):
     files += [(src, WORK / "tools" / src.name) for src in sorted((HERE / "tools").iterdir())
               if src.suffix in {".py", ".md"}]
     files += [(HERE / "attach_reporter.py", dist / "attach_reporter.py")]
-    files += [(HERE / "audit_policy.py", dist / "audit-policy-v4.py")]
+    files += [(HERE / "audit_policy.py", dist / "audit-policy-v5.py")]
     for src, dst in files:
         if dst.is_symlink():
             raise ValueError(f"linked target {dst.name}")

@@ -20,9 +20,9 @@ Both `start` and `resume` launch Codex. Each requires a clean checkout and the e
 
 Finish or stop the old coordinator before restarting the same command. Restarting creates a fresh conversation over the durable queue. Review outstanding tickets before reassigning work. A changed commit, profile or local instructions will not overwrite prior state. Check changes and retain a separate record of any migration.
 
-### Migrate an existing run to v4
+### Migrate an existing run to v5
 
-Keep the old source revision pinned in the queue until the migration. For a v3 installation with unmodified policy files, keep work in progress running, briefly hold new claims, and use the queue's exact prior revision. The offline path omits `--live` and requires a drained coordinator. Back up user files before any migration.
+Keep the old source revision pinned in the queue until the migration. For a v3 or v4 installation with unmodified policy files, keep work in progress running, briefly hold new claims, and use the queue's exact prior revision. The offline path omits `--live` and requires a drained coordinator. Back up user files before any migration.
 
 ```bash
 export PYTHONPATH="$PWD/src"
@@ -114,3 +114,5 @@ PYTHONPATH=src python -B -m unittest discover -s tests -p 'test_ag2_*.py'
 ```
 
 The tests use disposable directories, invented measurements and a fake CLI. The mount check is skipped on machines without user namespaces. The exchange tests use a separate tmux socket and synthetic ballots. No credentials are needed.
+
+The v5 [hold and audit procedure](scripts/ag2_workspace/README.md#보류와-과거-입력-검사) separates pending work from explicit holds. A hold applies to queued IDs only, including unstarted retries. Keep old hash lists and archived policies in place and use the v5 checker after migration.

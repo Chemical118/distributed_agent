@@ -1,63 +1,201 @@
-"""Read-only check of completed work and frozen project inputs across policy upgrades."""
+"""Verify current and archived inputs independently. The default audit is read-only."""
+import argparse
 from contextlib import closing
+from importlib.resources import files
 from pathlib import Path
 import hashlib
+import os
+import tempfile
 import json
+import re
 import sqlite3
 
-from ag2_research.policy import checked_root
+from ag2_research.policy import checked_root, digest, inside, profile
 from ag2_research.queue import Queue
 
 
-def digest(path):
-    with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+VERSIONS = "checkpoints/input-versions-v5.json"
+PIN = "input_versions_v5_sha256"
+EXTERNAL = "../../AGENTS.md"
+
+
+POLICY = "checkpoints/policy-v5.sha256"
+POLICY_PIN = "policy_v5_sha256"
+
+
+def check_live(root, meta):
+    cfg = inside(root, "config/profile.json")
+    if digest(cfg) != meta["profile"] or json.loads(cfg.read_bytes()) != profile():
+        raise ValueError("profile checksum mismatch")
+    if inside(root, "AGENTS.md").read_bytes() != files("ag2_research").joinpath("session.md").read_bytes():
+        raise ValueError("session instructions changed")
+
+
+def init_policy(root):
+    """Pin the managed policy once, including the audited script and predecessor manifest."""
+    root = checked_root(root)
+    queue = Queue(root)
+    path = inside(root, POLICY)
+    with queue._transaction(write=True) as db:
+        meta = dict(db.execute("SELECT key,value FROM meta"))
+        check_live(root, meta)
+        script = "checkpoints/audit-policy-v5.py"
+        if inside(root, script).read_bytes() != Path(__file__).read_bytes():
+            raise ValueError("installed audit script differs")
+        names = ["AGENTS.md", "config/profile.json", script]
+        previous = snapshots(root, meta)
+        if previous:
+            names.append("checkpoints/" + list(previous)[-1])
+        contents = "".join(f"{digest(inside(root, name))}  {name}\n" for name in names).encode()
+        pin = hashlib.sha256(contents).hexdigest()
+        if meta.get(POLICY_PIN, pin) != pin:
+            raise ValueError("existing policy seal differs")
+        if not path.exists():
+            with tempfile.NamedTemporaryFile(dir=path.parent) as tmp:
+                tmp.write(contents)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                os.link(tmp.name, path)
+        if path.read_bytes() != contents:
+            raise ValueError("existing policy manifest differs")
+        db.execute("INSERT OR IGNORE INTO meta VALUES(?,?)", (POLICY_PIN, pin))
+    return pin
 
 
 def snapshots(root, meta):
-    # Only the managed local guide and profile move. Never excuse changed input data.
-    names = {1:"inputs.sha256", 2:"policy72.sha256", 3:"policy-v3.sha256"}
+    names = {1: "inputs.sha256", 2: "policy72.sha256", 3: "policy-v3.sha256", 4: "policy-v4.sha256"}
     revisions = [(i, meta[f"v{i}_revision"]) for i in names if f"v{i}_revision" in meta]
-    following = [rev for _,rev in revisions[1:]] + [meta["revision"]]
+    following = [rev for _, rev in revisions[1:]] + [meta["revision"]]
     return {names[i]: root / "checkpoints" / f"policy-{old[:12]}-{new[:12]}"
-            for (i,old),new in zip(revisions,following)}
+            for (i, old), new in zip(revisions, following)}
 
 
-def audit(root):
-    root = checked_root(root)
-    queue = Queue(root)
-    with closing(sqlite3.connect(queue.path.as_uri()+"?mode=ro", uri=True)) as db:
-        archived = snapshots(root,dict(db.execute("SELECT key,value FROM meta")))
-    bad = []
+def versions(root, pin):
+    """Only the reviewed references in a pinned ledger may refer to earlier bytes."""
+    path = inside(root, VERSIONS)
+    if pin is None and not path.exists():
+        return {}
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != pin:
+        raise ValueError("unregistered or altered input versions")
+    items = json.loads(raw)
+    if not isinstance(items, list) or not items:
+        raise ValueError("empty input versions")
+    rules = {}
+    for entry in items:
+        fields = {"references", "input", "snapshot", "registered", "current", "reason"}
+        if not isinstance(entry, dict) or entry.keys() != fields:
+            raise ValueError("invalid version entry")
+        refs, rel = entry["references"], entry["input"]
+        if not isinstance(refs, list) or not refs or not str(entry["reason"]).strip():
+            raise ValueError("missing references or reason")
+        if rel != EXTERNAL:
+            inside(root, rel)
+        inside(root, entry["snapshot"])
+        if entry["snapshot"] == rel or entry["registered"] == entry["current"]:
+            raise ValueError("expected distinct input versions")
+        for field in ("current", "registered"):
+            if not re.fullmatch("[0-9a-f]{64}", entry[field]):
+                raise ValueError("invalid checksum")
+        for ref in refs:
+            if not isinstance(ref, str) or not ref or (ref, rel) in rules:
+                raise ValueError("missing or duplicate reference")
+            rules[ref, rel] = entry
+    return rules
+
+
+def matches(path, expected):
+    try:
+        return path.resolve() == path and path.is_file() and digest(path) == expected
+    except (OSError, RuntimeError):
+        return False
+
+
+def inspect_inputs(root, rules, archived, records):
+    bad, verified = [], []
+    remaining = set(rules)
+
+    def check(ref, rel, expected, path):
+        item = rules.get((ref, rel))
+        if item is None:
+            if not matches(path, expected):
+                bad.append([ref, rel])
+            return
+        remaining.discard((ref, rel))
+        original = inside(root, item["snapshot"])
+        registered_ok = expected == item["registered"] and matches(original, expected)
+        current_ok = matches(path, item["current"])
+        if not registered_ok:
+            bad.append([ref, rel, "registered input"])
+        if not current_ok:
+            bad.append([ref, rel, "current input"])
+        if registered_ok and current_ok:
+            verified.append([ref, rel])
+
     checked = 0
-    for row in queue.records():
-        if row["state"] not in {"done","negative"}:
+    for row in records:
+        if row["state"] not in {"done", "negative"}:
             continue
         checked += 1
         key = row["id"]
-        folder = root/"experiments"/key/str(row["attempts"])
+        folder = root / "experiments" / key / str(row["attempts"])
         try:
-            if (digest(folder/"report.md") != row["report_hash"]
-                    or json.loads((folder/"result.json").read_text()) != json.loads(row["result"])):
-                bad.append([key,"output"])
-        except (OSError,ValueError):
-            bad.append([key,"output"])
-        for rel,expected in json.loads(row["spec"])["inputs"].items():
-            if not (root/rel).is_file() or digest(root/rel) != expected:
-                bad.append([key,rel])
-    for sub in ("checkpoints","hypotheses"):
-        for f in sorted((root/sub).glob("*.sha256")):
-            for line in f.read_text().splitlines():
-                expected,rel = line.split("  ",1)
-                path = root/rel
-                if sub=="checkpoints" and f.name in archived and rel in ("AGENTS.md","config/profile.json"):
-                    path = archived[f.name]/path.name
-                if not path.is_file() or digest(path)!=expected:
-                    bad.append([str(f.relative_to(root)),rel])
-    return checked,bad
+            if (not matches(folder / "report.md", row["report_hash"])
+                    or json.loads((folder / "result.json").read_text()) != json.loads(row["result"])):
+                bad.append([key, "output"])
+        except (OSError, ValueError):
+            bad.append([key, "output"])
+        for rel, expected in json.loads(row["spec"])["inputs"].items():
+            check(key, rel, expected, root / rel)
+    for sub in ("checkpoints", "hypotheses"):
+        for manifest in sorted((root / sub).glob("*.sha256")):
+            for line in manifest.read_text().splitlines():
+                expected, rel = line.split("  ", 1)
+                path = root.parents[1] / "AGENTS.md" if rel == EXTERNAL else root / rel
+                if sub == "checkpoints" and manifest.name in archived and rel in ("AGENTS.md", "config/profile.json"):
+                    path = archived[manifest.name] / path.name
+                check(str(manifest.relative_to(root)), rel, expected, path)
+    bad.extend([ref, rel, "missing reference"] for ref, rel in sorted(remaining))
+    return checked, bad, verified
+
+
+def audit(root, *, pin=None):
+    root = checked_root(root)
+    queue = Queue(root)
+    with closing(sqlite3.connect(queue.path.as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        meta = dict(db.execute("SELECT key,value FROM meta"))
+        check_live(root, meta)
+        if not matches(inside(root, POLICY), meta.get(POLICY_PIN)):
+            raise ValueError("missing or changed policy-v5.sha256")
+        registered = meta.get(PIN)
+        if pin is not None and registered not in (None, pin):
+            raise ValueError("existing history cannot be replaced")
+        rules = versions(root, registered if pin is None else pin)
+        rows = db.execute("SELECT id,state,attempts,spec,report_hash,result FROM tasks ORDER BY rowid").fetchall()
+    result = inspect_inputs(root, rules, snapshots(root, meta), rows)
+    if pin is not None and not result[1]:
+        # Hold the writer lock only to commit the exact reviewed digest, never during the file scan.
+        with queue._transaction(write=True) as db:
+            if versions(root, pin) != rules:
+                raise ValueError("input versions changed during registration")
+            db.execute("INSERT OR IGNORE INTO meta VALUES(?,?)", (PIN, pin))
+            if db.execute("SELECT value FROM meta WHERE key=?", (PIN,)).fetchone()[0] != pin:
+                raise ValueError("conflicting input versions")
+    return result
 
 
 if __name__ == "__main__":
-    checked,bad = audit(Path.cwd())
-    print("completed",checked,"issues",bad)
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--init-policy", action="store_true", help="seal a reviewed v5 installation")
+    mode.add_argument("--pin-reviewed", metavar="SHA256", help="one-time registration of reviewed historical inputs")
+    args = parser.parse_args()
+    if args.init_policy:
+        print("policy sealed", init_policy(Path.cwd()))
+        raise SystemExit(0)
+    checked, bad, verified = audit(Path.cwd(), pin=args.pin_reviewed)
+    print("completed", checked, "issues", bad)
+    print("verified historical references", len(verified), verified)
     raise SystemExit(int(bool(bad)))

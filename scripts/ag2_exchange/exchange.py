@@ -150,27 +150,99 @@ class Exchange:
             raise ValueError("cannot rewind receipt")
         atomic(checked_dir(self.dirs[owner])/"ack.json",dump({"at":stamp(dt.datetime.now(KST)),"slot":slot,
                 "from":rec["from"],"status":rec["status"],"digest":rec.get("digest")}))
+
     def last_review(self):
         return max((p.stem for p in self.history.glob("*.ready") if re.fullmatch(r"\d{8}",p.stem)),default=None)
 
-    def review_acked(self,owner):
+    def _review_state(self,owner,name="review-ack.json"):
         try:
-            return readfile(self.dirs[owner]/"review-ack.json")[0]["day"]
+            return readfile(self.dirs[owner]/name)[0]
         except FileNotFoundError:
-            return None
+            return {}
 
-    def read_review(self,day):
+    def review_acked(self,owner):
+        return self._review_state(owner).get("day")
+
+    def _review_ready(self,day):
         if not re.fullmatch(r"\d{8}",day):
             raise ValueError("Date must be YYYYMMDD")
         receipt,_=readfile(self.history/(day+".ready"))
+        if (not isinstance(receipt,dict) or receipt.get("day")!=day
+                or not isinstance(receipt.get("sha256"),str) or not re.fullmatch(r"[0-9a-f]{64}",receipt["sha256"])):
+            raise ValueError("invalid review receipt")
+        return receipt
+
+    def review_pending(self,owner,day):
+        ack=self._review_state(owner)
+        ack_day=ack.get("day","")
+        if day<ack_day:
+            return False
+        ready=self._review_ready(day)
+        # A date-only receipt covers the original unless a correction is marked.
+        seen=ack.get("sha256") or ready.get("previous_sha256")
+        return day>ack_day or bool(seen and seen!=ready["sha256"])
+
+    def read_review(self,day):
+        receipt=self._review_ready(day)
         path=self.base.parents[1]/"daily_report"/(day[4:]+".md")
         checked_dir(path.parent)
         if path.is_symlink() or not path.is_file():
             raise ValueError("missing daily report")
         data=path.read_bytes()
-        if receipt["day"]!=day or receipt["sha256"]!=hashlib.sha256(data).hexdigest():
+        digest=hashlib.sha256(data).hexdigest()
+        if digest!=receipt["sha256"] or digest!=self._review_ready(day)["sha256"]:
             raise ValueError("report changed since publication")
         return receipt,data.decode("utf-8")
+
+    @contextlib.contextmanager
+    def _review_lock(self,owner):
+        # The mailbox directory stays in place across atomic receipt replacements.
+        folder=checked_dir(self.dirs[owner])
+        fd=os.open(folder,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX)
+            yield folder
+        finally:
+            os.close(fd)
+
+    def remember_review(self,owner,receipt):
+        day=receipt["day"]
+        with self._review_lock(owner) as folder:
+            prior=self._review_state(owner,"review-read.json")
+            digest=receipt["sha256"]
+            if digest!=self._review_ready(day)["sha256"] or day<prior.get("day",""):
+                raise ValueError("stale read. Run read-review again")
+            # Preserve the actual hash even when day-only acknowledgements are ambiguous.
+            explicit=prior.get("day")==day and (prior.get("explicit_only") or prior.get("sha256")!=digest)
+            atomic(folder/"review-read.json",dump({"day":day,"sha256":digest,"explicit_only":explicit}))
+
+    def ack_review(self,owner,day,sha256=None):
+        with self._review_lock(owner) as folder:
+            ack=self._review_state(owner)
+            if day<ack.get("day",""):
+                raise ValueError("cannot rewind review receipt")
+            pending=self._review_state(owner,"review-read.json")
+            if pending.get("day")!=day:
+                pending={}
+            if sha256 is None:
+                source=pending or ack
+                if source.get("day")==day and not source.get("explicit_only"):
+                    sha256=source.get("sha256")
+            receipt,_=self.read_review(day)
+            if sha256!=receipt["sha256"]:
+                # Retire a rejected read so the legacy pair can retry after a fresh read.
+                if sha256 and pending.get("sha256")==sha256:
+                    (folder/"review-read.json").unlink()
+                raise ValueError("missing, ambiguous or stale hash. Run read-review and pass its SHA256 to ack-review")
+            if (ack.get("day"),ack.get("sha256"))!=(day,sha256):
+                if pending.get("sha256")!=sha256:
+                    raise ValueError("this owner must read-review before confirming this version")
+                # Only commit the matched version, even if publication races the rename.
+                atomic(folder/"review-ack.json",dump(dict(receipt,at=stamp(dt.datetime.now(KST)))))
+            if pending:
+                (folder/"review-read.json").unlink()
+            if self._review_ready(day)["sha256"]!=sha256:
+                raise ValueError("review changed during acknowledgement. Run read-review again")
 
     def wait(self,owner):
         libc=ctypes.CDLL(None,use_errno=True)
@@ -186,7 +258,7 @@ class Exchange:
                 if slot and slot>(self.acked(owner) or ""):
                     return slot
                 review=self.last_review()
-                if review and review>(self.review_acked(owner) or ""):
+                if review and self.review_pending(owner,review):
                     return "review "+review
                 if not select.select([fd],[],[],max(0,end-time.monotonic()))[0]:
                     return None
@@ -208,6 +280,8 @@ def main():
             p.add_argument("slot",nargs="?")
         if verb in ("read-review","ack-review"):
             p.add_argument("day")
+        if verb=="ack-review":
+            p.add_argument("sha256",nargs="?",help="SHA256 printed by read-review")
         if verb=="ack":
             p.add_argument("slot")
     a=parser.parse_args()
@@ -220,16 +294,22 @@ def main():
         print("KST",latest)
         for owner in (A,B):
             print(owner,"out",box.load(latest)[owner]["status"] if latest else "pending","ack",box.acked(owner))
-        print("review",box.last_review(),{owner:box.review_acked(owner) for owner in (A,B)})
+        day=box.last_review()
+        print("review",day,{owner:box.review_acked(owner) for owner in (A,B)})
+        if day:
+            print("review pending",[owner for owner in (A,B) if box.review_pending(owner,day)])
     elif a.cmd in ("read-review","ack-review"):
-        rec,data=box.read_review(a.day)
-        if a.cmd=="read-review":
-            print(data)
-        else:
-            if a.day < (box.review_acked(a.owner) or ""):
-                raise ValueError("cannot rewind review receipt")
-            atomic(checked_dir(box.dirs[a.owner])/"review-ack.json",dump(dict(rec,at=stamp(dt.datetime.now(KST)))))
-            print("review ack",a.owner,a.day)
+        try:
+            if a.cmd=="read-review":
+                rec,data=box.read_review(a.day)
+                print("review",a.day,"sha256",rec["sha256"],flush=True)
+                print(data,flush=True)
+                box.remember_review(a.owner,rec)
+            else:
+                box.ack_review(a.owner,a.day,a.sha256)
+                print("review ack",a.owner,a.day)
+        except (ValueError,OSError) as e:
+            parser.error(str(e))
     elif a.cmd=="check":
         print(a.owner,box.out(a.owner)["updated"],"OK")
     elif a.cmd=="wait":

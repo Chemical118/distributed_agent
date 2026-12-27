@@ -6,10 +6,12 @@ import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from importlib.util import find_spec
+from io import StringIO
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
 
+from ag2_research.cli import main
 from ag2_research.corpus import snapshot
 from ag2_research.policy import (
     ASTRA,
@@ -481,3 +483,108 @@ class QueueTests(unittest.TestCase):
         self.queue.fail(claim["ticket"], "blocked", "access condition")
         self.assertEqual(self.queue.claim(), [])
         self.assertEqual(self.queue.status()["counts"], {"blocked": 1})
+
+    def test_hold_cli_preserves_retries_and_excludes_both_claim_paths(self):
+        def cli(*args):
+            with patch("sys.stdout", new_callable=StringIO) as output:
+                self.assertEqual(main(["--root", str(self.root), *args]), 0)
+            return json.loads(output.getvalue())
+
+        jobs = [spec("retry"), spec("new"), spec("child", after=["new"]), spec("ready")]
+        self.queue.add(jobs)
+        (first,) = self.queue.claim()
+        self.queue.fail(first["ticket"], "timeout", "previous attempt")
+        before = self.queue.status()
+        config = self.root / "config/profile.json"
+        original = config.read_bytes()
+        with patch("ag2_research.queue._now", return_value=123456):
+            result = cli("hold", "retry", "new", "retry", "--reason", "검토 대기")
+        self.assertEqual(result, {"held": ["retry", "new"], "already_held": []})
+        status = cli("status")
+        self.assertEqual(status["counts"], {"held": 2, "queued": 2})
+        self.assertEqual(status["failures"], before["failures"])
+        for old, current in zip(before["jobs"][:2], status["jobs"][:2]):
+            expected = dict(old, state="held", hold_reason="검토 대기", held_at=123456)
+            self.assertEqual(current, expected)
+        self.assertEqual(status["jobs"][2:], before["jobs"][2:])
+        self.assertEqual(self.queue.add(jobs)["added"], [])
+        self.assertEqual(
+            cli("hold", "retry", "new", "--reason", "another reason"),
+            {"held": [], "already_held": ["retry", "new"]},
+        )
+        self.assertEqual(cli("status"), status)
+        self.assertEqual(config.read_bytes(), original)
+        self.assertEqual(cli("claim", "--id", "retry"), [])
+        self.assertEqual(ids(cli("claim", "--count", "16")), ["ready"])
+        self.assertEqual(cli("claim", "--id", "new"), [])
+        self.assertFalse((self.root / "experiments/retry/2").exists())
+        self.assertFalse((self.root / "experiments/new").exists())
+
+    def test_hold_rejects_whole_batch_without_changing_existing_work(self):
+        names = ("live", "blocked", "done", "negative", "failed")
+        self.queue.add([spec(name) for name in (*names, "waiting")])
+        live, blocked, done, negative, failed = self.queue.claim(5)
+        self.queue.bind(live["ticket"], "running-agent")
+        self.queue.fail(blocked["ticket"], "blocked", "access condition")
+        self.finish(done)
+        self.finish(negative, disposition="negative")
+        self.queue.fail(failed["ticket"], "failed", "first failure")
+        (retry,) = self.queue.claim(job_id="failed")
+        self.queue.fail(retry["ticket"], "failed", "last failure")
+        before, records = self.queue.status(), self.queue.records()
+        for job in ("missing", *names):
+            with self.subTest(job=job):
+                with self.assertRaisesRegex(ValueError, job):
+                    self.queue.hold(["waiting", job], "pause")
+                self.assertEqual(self.queue.status(), before)
+                self.assertEqual(self.queue.records(), records)
+        self.assertEqual(self.queue.hold(["waiting"], "pause")["held"], ["waiting"])
+        self.assertEqual(self.queue.claim(16), [])
+        self.assertEqual(self.queue.status()["active"], before["active"])
+        self.assertEqual(self.queue.status()["failures"], before["failures"])
+
+    def test_hold_requires_ids_and_reason_and_keeps_original_hold(self):
+        self.queue.add([spec(), spec("b")])
+        invalid = [([], "pause"), ("a", "pause"), (["a", "../bad"], "pause"), (["a"], "  ")]
+        for jobs, reason in invalid:
+            with self.subTest(jobs=jobs, reason=reason), self.assertRaises(ValueError):
+                self.queue.hold(jobs, reason)
+        self.assertEqual(self.queue.status()["counts"], {"queued": 2})
+        self.queue.hold(["a"], "first")
+        self.assertEqual(
+            self.queue.hold(["a", "b"], "second"), {"held": ["b"], "already_held": ["a"]}
+        )
+        reasons = [j["hold_reason"] for j in self.queue.status()["jobs"]]
+        self.assertEqual(reasons, ["first", "second"])
+
+    def test_hold_receipt_protects_against_partial_state_restore(self):
+        self.queue.add([spec()])
+        self.queue.hold(["a"], "original")
+        with self.queue._transaction(write=True) as db:
+            db.execute("UPDATE tasks SET state='queued' WHERE id='a'")
+        self.assertEqual(self.queue.claim(), [])
+        self.assertEqual(self.queue.claim(job_id="a"), [])
+        self.queue.hold(["a"], "repair")
+        self.assertEqual(self.queue.status()["jobs"][0]["hold_reason"], "original")
+
+    def test_competing_hold_and_claim_are_atomic(self):
+        self.queue.add([spec(), spec("b")])
+        barrier = Barrier(2)
+
+        def hold():
+            other = Queue(self.root)
+            barrier.wait(timeout=10)
+            return other.hold(["a", "b"], "pause")
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(hold)
+            barrier.wait(timeout=10)
+            claims = self.queue.claim(job_id="b")
+            if claims:
+                self.assertEqual(ids(claims), ["b"])
+                with self.assertRaisesRegex(ValueError, "active"):
+                    pending.result()
+                self.assertEqual(self.queue.status()["counts"], {"queued": 1, "active": 1})
+            else:
+                self.assertEqual(pending.result()["held"], ["a", "b"])
+                self.assertEqual(self.queue.status()["counts"], {"held": 2})

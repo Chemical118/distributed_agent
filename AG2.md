@@ -35,6 +35,8 @@ python -B -m ag2_research --root "$work" model-orders
 
 Run the upgrade only when the old revision differs from the target. The migration verifies the original, saves the old guide, profile and consistent SQLite snapshot, and changes managed files and metadata under a write lock. The old verified v2 routing upgrade is also supported. Repeating the same migration with the original revision is idempotent. Reload the instructions, current user orders, queue state and 12-hour report process when updating live. Existing seed decisions, attempts, budget and report clock are preserved. Record new evidence under a new ID.
 
+For previously started tasks, preserve any manual assignment overrides until settlement, including pending retries. Check the original receipts before dispatch. Never replay an already completed attempt or release a blocked task during migration. Finish untagged work as a report and register separate tracked validation and submission tasks. The new routing order governs first claims after registration.
+
 ## Operate the queue
 
 The CLI is also available as `distributed_agents ag2`, `ag2-research` or `PYTHONPATH=src python -B -m ag2_research`. For a manual session, set the private cache and import path once in the shell. Use the protected launcher for actual work alongside the previous study.

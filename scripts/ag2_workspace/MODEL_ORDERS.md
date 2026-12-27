@@ -24,4 +24,4 @@
 - 가설·종합·반론은 별도 작업 ID 두 개로 구성한다. 예를 들어 `idea-7`과 `parallel-opus-idea-7`을 동일 자료로 예약한다. 메인이 등록·배정하는 구조다. `claim`이 추가 에이전트를 자동 호출하지 않는다. [준비 도구](parallel_opus.py)는 원 작업과 대상 폴더를 확인해 보조 작업 명세를 생성한다. 한 쌍은 두 슬롯을 사용한다.
 - ag_toy의 [확인한 상태](model-orders/persistent-20261226-1855.json)는 루트에서 `python -I -B .codex/review/user_orders.py FILE`로 반영한다. 방향 패널의 각 자리는 1개, verification·reading·survey는 기본과 대체 2개를 지정한다. 이력은 `.codex/review/user-model-orders.json`이다. 메인이 다음 배정 전에 reviewers.json과 literature.json을 다시 읽는다.
 - 4인 자정 심사는 별도 고정 패널이다. 두 연구의 하위 에이전트 변경으로 교체되지 않는다. 사용자 지시 없이 자정 패널, 예산, 승인 범위, 서비스 계정을 바꾸지 않는다.
-- 기존 분산 연구의 전환 전 유효 배정은 로컬 checkpoints/fallback-override.jsonl과 원장으로 대조한다. 당시 시스템의 nominal 모델을 소급 변경하지 않는다. 새 model-order 이후에는 claim의 실제 배정을 쓰고 같은 역할에 수동 변경을 중복 적용하지 않는다.
+- 기존 분산 연구의 전환 전 유효 배정은 로컬 checkpoints/fallback-override.jsonl과 원장으로 대조한다. 명령을 등록할 때 이미 최초 배정을 받은 과제는 대기열의 구형 모델 표시와 실사용 모델이 다를 수 있다. 대기 중인 재시도까지 포함해 이 과제들만 당시 수동 배정과 중단 규칙을 유지하고, 과제 ID별로 중복 호출을 금지한다. 최초 예약이 명령 등록 이후인 과제는 claim이 반환한 배정을 따른다.

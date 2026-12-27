@@ -2,6 +2,10 @@
 
 The AG2 extension uses the interactive Codex session as its coordinator. It is independent of the bundled Shi reports, Rosalind API build, and perturbation-specific query prompts. Existing commands and datasets stay available. No model key or copy of the original large atlas is required for the offline checks.
 
+## Two-session research package
+
+Use the [workspace guide](scripts/ag2_workspace/README.md) for an independent persistent main, its [project instructions](scripts/ag2_workspace/AGENTS.md), [model orders](scripts/ag2_workspace/MODEL_ORDERS.md), shared paper tools, both approved objectives and the midnight review. The [common direction](scripts/ag2_exchange/DIRECTION.md) treats discovery, model improvement, methods, interpretation/benchmarking and resources equally. There are no field quotas. The number of concurrent workers is a scheduling choice. Before committing to validation, declare the primary contribution, the AG2 output and a comparison that would expose its value or limitations.
+
 ## Start a project session
 
 Use a Linux checkout in `<workspace>/distributed_agent`, a sibling `research` directory and Python 3.11+. Start from the fork using the local environment that already supplies the four Codex models. The launcher uses Bash, bubblewrap, flock, findmnt, Git and the Codex CLI. Verify the mount layout first.
@@ -16,16 +20,20 @@ Both `start` and `resume` launch Codex. Each requires a clean checkout and the e
 
 Finish or stop the old coordinator before restarting the same command. Restarting creates a fresh conversation over the durable queue. Review outstanding tickets before reassigning work. A changed commit, profile or local instructions will not overwrite prior state. Check changes and retain a separate record of any migration.
 
-### Apply the v3 policy to an existing run
+### Migrate an existing run to v4
 
-Drain active assignments, preserve the checkpoint, and exit the old coordinator after its background work has finished. From a clean source checkout, run the following with the previous pinned revision and the existing coordinator UUID.
+Keep the old source revision pinned in the queue until the migration. For a v3 installation with unmodified policy files, keep work in progress running, briefly hold new claims, and use the queue's exact prior revision. The offline path omits `--live` and requires a drained coordinator. Back up user files before any migration.
 
 ```bash
-PYTHONPATH=src python -B -m ag2_research --root ../research/ag2_output_discover_dist upgrade-policy --from-revision "$previous_commit"
-scripts/ag2_session.sh resume "$(git rev-parse HEAD)" "$coordinator_uuid"
+export PYTHONPATH="$PWD/src"
+work=../research/ag2_output_discover_dist
+previous_commit=$(python -B -m ag2_research --root "$work" status | python -c 'import json, sys; print(json.load(sys.stdin)["revision"])')
+python -B -m ag2_research --root "$work" upgrade-policy --from-revision "$previous_commit" --live
+python -B -m ag2_research --root "$work" model-order scripts/ag2_workspace/model-orders/user-20261226-1727.json
+python -B -m ag2_research --root "$work" model-orders
 ```
 
-The offline upgrade takes the coordinator lock and rejects active leases and modified instructions. For a running unmodified v2 project, use `upgrade-policy --from-revision "$previous_commit" --live` while briefly holding new claims. This routing update uses the SQLite write transaction and preserves the current coordinator and active leases. Reload the profile in the same session after the update. It backs up the previous profile, instructions and SQLite queue in the private checkpoints directory. Recorded attempts retain their original models. Newly issued attempts follow v3. Previously dispatched final substitutes stay final. A repeated upgrade to the same commit is idempotent. The report clock and Colab accounting remain unchanged.
+Run the upgrade only when the old revision differs from the target. The migration verifies the original, saves the old guide, profile and consistent SQLite snapshot, and changes managed files and metadata under a write lock. The old verified v2 routing upgrade is also supported. Repeating the same migration with the original revision is idempotent. Reload the instructions, current user orders, queue state and 12-hour report process when updating live. Existing seed decisions, attempts, budget and report clock are preserved. Record new evidence under a new ID.
 
 ## Operate the queue
 
@@ -57,7 +65,9 @@ Each attempt owns a distinct `experiments/<id>/<attempt>/` directory. Its report
 
 Use `negative` for measured negatives and `blocked` for inaccessible work. A candidate requires a nested, [evidence-backed record](src/ag2_research/evidence.py). See the [offline examples](tests/test_ag2_evidence.py). Only a separately logged verification report with a matching hash and verified_candidate_id can satisfy the final queue review check. File identity is checked mechanically. Scientific validity and cohort independence still require review.
 
-Use `fail TICKET failed REASON` only after confirming the native attempt stopped. For survey, inventory and direction, the order is Sonnet 5.6 xhigh → Sonnet 5.5 xhigh → Fable 5.2 medium. The third attempt is reserved for a retryable failure of Sonnet 5.5. Stop on success. Primary Opus still moves once to Fable high and primary Fable once to Astra xhigh. No route retries a substitute Fable. Access restrictions are recorded as blocked. No lease is silently stolen. To revise an input, create a new task ID and retain the previous outcome. Use `add FILE` to load a topologically ordered JSON array as shown in the session instructions.
+Use `fail TICKET failed REASON` only after confirming the native attempt stopped. Check `model-orders` for effective assignments and `profile` for the versioned defaults. The supplied user order routes Sonnet 5.6 xhigh → Sonnet 5.5 xhigh → Astra medium and ordinary Opus xhigh → Astra high. Hypothesis, synthesis and challenge use two separately registered tasks for Astra xhigh and Opus xhigh, each with no fallback. Both use slots. Record access or safety restrictions as blocked. Never steal a lease. Submit arrays with `add FILE` as described in the [session guide](src/ag2_research/session.md).
+
+For formal verification and submission tasks, predeclare the same `track` and use that track in the candidate. Ordinary exploration may omit it. The [evidence contract](EVIDENCE.md) describes per-track validation and all required gates. Keep rejected work and early leads separate. The 12-hour queue report groups declared tracks, leaving older untagged entries unclassified.
 
 ```bash
 python -B -m ag2_research find CAGE
@@ -80,8 +90,8 @@ Reviewers can join round two independently for missed candidates. A first-round 
 The supplied user units target Linux, `$HOME/95_genome_research`, Python 3.11+ at `$HOME/.mamba/envs/codex/bin/python`, system tmux and bubblewrap, and locally authenticated `agy`, `codex` and `claude` in `$HOME/.local/bin`. Install from the fork root. This copies a fixed list of source files into `.codex/ag2-exchange` under the workspace and installs user units. It preserves inboxes, run history and reports. Prepare the distributed team's mailbox under its own project as described in the guide.
 
 ```bash
-scripts/ag2_exchange/install.sh
-scripts/ag2_exchange/install.sh --check
+python -I -B scripts/ag2_workspace/install.py
+python -I -B scripts/ag2_workspace/install.py --check
 systemctl --user daemon-reload
 ```
 
@@ -97,6 +107,8 @@ systemctl --user list-timers ag2-exchange.timer ag2-daily-review.timer
 ```bash
 PYTHONPATH=src python -B -m unittest discover -s tests -p 'test_ag2_*.py'
 (cd scripts/ag2_exchange && python -B -m unittest discover -s tests)
+(cd scripts/ag2_workspace/review && python -B -m unittest discover)
+(cd scripts/ag2_workspace/tools && python -B -m unittest discover)
 ```
 
 The tests use disposable directories, invented measurements and a fake CLI. The mount check is skipped on machines without user namespaces. The exchange tests use a separate tmux socket and synthetic ballots. No credentials are needed.

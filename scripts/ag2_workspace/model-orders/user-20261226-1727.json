@@ -1,0 +1,112 @@
+{
+  "id": "user-20261226-1727",
+  "effective_kst": "2026-12-26T17:27:00+09:00",
+  "routes": {
+    "survey": [
+      [
+        "anthropic/claude-sonnet-5-6",
+        "xhigh"
+      ],
+      [
+        "anthropic/claude-sonnet-5-5",
+        "xhigh"
+      ],
+      [
+        "gpt-6.3-astra",
+        "medium"
+      ]
+    ],
+    "inventory": [
+      [
+        "anthropic/claude-sonnet-5-6",
+        "xhigh"
+      ],
+      [
+        "anthropic/claude-sonnet-5-5",
+        "xhigh"
+      ],
+      [
+        "gpt-6.3-astra",
+        "medium"
+      ]
+    ],
+    "direction": [
+      [
+        "anthropic/claude-sonnet-5-6",
+        "xhigh"
+      ],
+      [
+        "anthropic/claude-sonnet-5-5",
+        "xhigh"
+      ],
+      [
+        "gpt-6.3-astra",
+        "medium"
+      ]
+    ],
+    "reading": [
+      [
+        "anthropic/claude-opus-5-6",
+        "xhigh"
+      ],
+      [
+        "gpt-6.3-astra",
+        "high"
+      ]
+    ],
+    "analysis": [
+      [
+        "anthropic/claude-opus-5-6",
+        "xhigh"
+      ],
+      [
+        "gpt-6.3-astra",
+        "high"
+      ]
+    ],
+    "methods": [
+      [
+        "anthropic/claude-opus-5-6",
+        "xhigh"
+      ],
+      [
+        "gpt-6.3-astra",
+        "high"
+      ]
+    ],
+    "verification": [
+      [
+        "anthropic/claude-opus-5-6",
+        "xhigh"
+      ],
+      [
+        "gpt-6.3-astra",
+        "high"
+      ]
+    ],
+    "hypothesis": [
+      [
+        "gpt-6.3-astra",
+        "xhigh"
+      ]
+    ],
+    "synthesis": [
+      [
+        "gpt-6.3-astra",
+        "xhigh"
+      ]
+    ],
+    "challenge": [
+      [
+        "gpt-6.3-astra",
+        "xhigh"
+      ]
+    ],
+    "parallel-opus": [
+      [
+        "anthropic/claude-opus-5-6",
+        "xhigh"
+      ]
+    ]
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "id": "persistent-20261226-1855",
+  "effective_kst": "2026-12-26T18:55:00+09:00",
+  "routes": {
+    "direction.F": [
+      [
+        "anthropic/claude-fable-5-2",
+        "high"
+      ]
+    ],
+    "direction.A": [
+      [
+        "gpt-6.3-astra",
+        "max"
+      ]
+    ],
+    "direction.O": [
+      [
+        "anthropic/claude-opus-5-6",
+        "xhigh"
+      ]
+    ],
+    "verification": [
+      [
+        "anthropic/claude-opus-5-6",
+        "xhigh"
+      ],
+      [
+        "gpt-6.3-astra",
+        "high"
+      ]
+    ],
+    "reading": [
+      [
+        "anthropic/claude-opus-5-6",
+        "xhigh"
+      ],
+      [
+        "gpt-6.3-astra",
+        "high"
+      ]
+    ],
+    "survey": [
+      [
+        "anthropic/claude-sonnet-5-6",
+        "xhigh"
+      ],
+      [
+        "gpt-6.3-astra",
+        "medium"
+      ]
+    ]
+  }
+}

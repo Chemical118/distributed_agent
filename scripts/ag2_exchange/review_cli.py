@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 
 from exchange import SECRET
+from submission import RUBRIC
 
 HOME = Path.home()
 MODELS = {
@@ -18,7 +19,7 @@ MODELS = {
     'fable': ('claude', 'claude-fable-5-2', 'xhigh'),
     'opus': ('claude', 'claude-opus-5-6', 'xhigh'),
 }
-CAPS = [25, 20, 15, 15, 10, 10, 5]
+CAPS = [cap for _, cap in RUBRIC]
 TEXT_FIELDS = ('strength', 'objection', 'test', 'revision')
 ROUND_LIMIT = 40 * 60
 
@@ -66,7 +67,8 @@ def obj(props):
 
 def schema(ids):
     review = obj({
-        'scores': {'type': 'array', 'items': {'type': 'integer'}, 'minItems': 7, 'maxItems': 7},
+        'scores': {'type': 'array', 'items': {'type': 'integer'},
+                   'minItems': len(CAPS), 'maxItems': len(CAPS)},
         'strength': {'type': 'string'}, 'objection': {'type': 'string'},
         'test': {'type': 'string'}, 'fatal': {'type': 'boolean'},
         'confidence': {'type': 'string', 'enum': ['high', 'medium', 'low']},

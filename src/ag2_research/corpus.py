@@ -73,6 +73,8 @@ def snapshot(queue: Queue, label: str, parquet=False) -> dict:
             sources = result["sources"]
             if "candidate" in result:
                 candidate = result["candidate"]
+                if candidate.get("track") != unit.get("track"):
+                    raise ValueError("changed candidate track")
                 evaluation = validate_candidate(candidate, queue.root)
                 if evaluation["score"] != r["score"] or evaluation["eligible"] != r["eligible"]:
                     raise ValueError("changed assessment")
@@ -83,6 +85,7 @@ def snapshot(queue: Queue, label: str, parquet=False) -> dict:
                 task=r["id"],
                 heads=unit["heads"],
                 role=unit["role"],
+                track=unit.get("track"),
                 result=result,
                 report=report,
                 sha256=r["report_hash"],

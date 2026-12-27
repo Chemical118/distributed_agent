@@ -23,12 +23,15 @@ def configure(parser):
         help="private .../research/ag2_output_discover_dist directory",
     )
     commands = parser.add_subparsers(dest="operation", required=True)
-    commands.add_parser("profile", help="show role and budget defaults without starting work")
+    commands.add_parser("profile", help="show the pinned base policy; use model-orders for live assignments")
     init = commands.add_parser("init", help="initialize private storage only")
     init.add_argument("--revision", help="full fork commit, default current checkout HEAD")
     upgrade = commands.add_parser("upgrade-policy", help="upgrade the pinned role policy")
     upgrade.add_argument("--from-revision", required=True)
-    upgrade.add_argument("--live", action="store_true", help="v2 to v3 routing-only transition")
+    upgrade.add_argument("--live", action="store_true", help="verified v2 or v3 to v4 migration, preserving active work")
+    commands.add_parser("model-orders", help="show recorded user orders and current model routes")
+    cmd = commands.add_parser("model-order", help="record one authorized JSON route change for new work")
+    cmd.add_argument("file", help="local JSON file with id, effective_kst and routes")
     commands.add_parser("seed", help="enqueue the initial portfolio once")
     commands.add_parser("status", help="show jobs and outstanding attempt receipts")
     commands.add_parser("assets", help="show input availability, never credential values")
@@ -92,6 +95,13 @@ def _dispatch(args):
 
         return status(root)
     queue = Queue(root)
+    if op == "model-orders":
+        return queue.orders()
+    if op == "model-order":
+        source = Path(args.file)
+        if source.is_symlink() or not source.is_file() or source.stat().st_size > 65536:
+            raise ValueError("expected a small regular JSON model order")
+        return queue.record_order(json.loads(source.read_text(encoding="utf-8")))
     if op == "seed":
         return seed(queue)
     if op == "add":

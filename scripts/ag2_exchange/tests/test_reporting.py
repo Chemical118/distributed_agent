@@ -27,7 +27,7 @@ def candidate(owner="ag_toy", **fields):
 
 def review(total, **fields):
     scores = []
-    for limit in (25, 20, 15, 15, 10, 10, 5):
+    for limit in (25, 20, 10, 10, 15, 10, 10):
         value = min(limit, total)
         scores.append(value)
         total -= value
@@ -227,13 +227,26 @@ class AggregationTests(unittest.TestCase):
     def test_equal_totals_can_hide_disagreement_by_criterion(self):
         first = stage(C01=[60, 60, 60, None])
         second = stage(C01=[None, 60, None, 0])
-        second["astra"]["C01"]["scores"] = [20, 20, 15, 3, 2, 0, 0]
+        second["astra"]["C01"]["scores"] = [20, 20, 10, 5, 3, 2, 0]
         text = report(first, second)
         self.assertIn("반영 총점 모두 60점 · 항목별 최대 원점수 차이 5점 (독창성)", text)
         self.assertIn("항목별 점수도 동일", report(first, {}))
 
 
 class ReportTests(unittest.TestCase):
+    def test_track_labels_do_not_change_scores_or_assign_a_legacy_track(self):
+        first = stage(C01=[92, 85, 72, 60], C02=[92, 85, 72, 60])
+        candidates = {"C01":candidate(), "C02":candidate("ag_toy_dist_run")}
+        legacy = report(first, {}, candidates=candidates)
+        for track in ("discovery", "model", "method", "interpretation", "resource"):
+            with self.subTest(track=track):
+                cards = {**candidates, "C01":candidate(track=track)}
+                text = report(first, {}, candidates=cards)
+                self.assertIn(f"- **기여 트랙** {track}\n", text)
+                self.assertEqual(text.replace(f"- **기여 트랙** {track}\n", ""), legacy)
+                self.assertIn("공동 1위", summary(text, "C02"))
+        self.assertNotIn("**기여 트랙**", legacy)
+
     def test_joined_review_shows_missing_first_and_independent_comments(self):
         second = {"neon": {"C01": review(0, confidence="low", strength="색상표가 있다",
                                          objection="두 색이 같다", test="다른 별을 본다",
@@ -284,7 +297,7 @@ class ReportTests(unittest.TestCase):
         first = stage(C01=[60, 81, 64, 77])
         second = stage(C01=[60, 78, 64, 77])
         second["neon"]["C01"] = review(
-            0, scores=[20, 17, 11, 9, 7, 3, 2], confidence="high",
+            0, scores=[20, 17, 7, 8, 11, 2, 4], confidence="high",
             revision="색상표 재확인", strength="두 색을 구별함",
             objection="흐린 날 자료 부족", test="구름 모형 사용",
         )
@@ -293,10 +306,10 @@ class ReportTests(unittest.TestCase):
         self.assertIn("심사 완료", text)
         self.assertIn("비교 대상 부족", summary(text))
         expected = [
-            "독창성 (25) | 25 → 20", "생물학적 중요성 (20) | 20 → 17",
-            "실증 근거 (15) | 15 → 11", "독립 검증 가능성 (15) | 0 → 9",
-            "AG2 기여도 (10) | 0 → 7", "일반화 (10) | 0 → 3",
-            "추가 연구 실현 가능성 (5) | 0 → 2", "합계 (100) | 60 → 69",
+            "독창성 (25) | 25 → 20", "트랙별 과학적·기술적 파급력 (20) | 20 → 17",
+            "실증 근거 (10) | 10 → 7", "독립 검증 가능성 (10) | 5 → 8",
+            "경쟁 설명·반증 (15) | 0 → 11", "AG2 기여도 (10) | 0 → 2",
+            "일반화 (10) | 0 → 4", "합계 (100) | 60 → 69",
             "확신도 | 보통 → 높음 | 보통 → 낮음",
         ]
         positions = [text.index(item) for item in expected]

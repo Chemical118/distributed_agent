@@ -13,7 +13,7 @@ from submission import blind
 
 
 def vote(n=20):
-    return dict(scores=[n,16,12,13,5,6,3],strength="basis",objection="critique",
+    return dict(scores=[n,16,9,8,11,5,6],strength="basis",objection="critique",
                 test="compare",fatal=False,confidence="medium",revision="unchanged")
 
 
@@ -30,7 +30,7 @@ def synthetic_cli(output, code=1, err=b'', timeout=False):
                 raise subprocess.TimeoutExpired('fake',opts['timeout'])
         def wait(self):
             return self.returncode
-    with patch.object(cli,'command',return_value=([],b'',b'')), \
+    with patch.object(cli,'command',return_value=([],b'',b'')),patch.object(cli,'env_for',return_value={}), \
          patch.object(cli.subprocess,'Popen',Fake),patch.object(cli.os,'killpg'):
         return cli.run('opus','demo',['C01'])
 
@@ -83,6 +83,8 @@ class Retry(unittest.TestCase):
         self.candidates={cid:dict(title=cid,question="q",evidence="9/10",limits="unknown",
                                   overlap="none",request="compare",source="local",owner="team")
                          for cid in ('C01','C02','C03')}
+        self.candidates['C01']['track']='method'
+        self.candidates['C03']['track']='resource'
         self.cards=blind(self.candidates)
         wait=patch.object(p,'RETRY_WAIT',0)
         wait.start()
@@ -140,6 +142,21 @@ class Retry(unittest.TestCase):
         self.assertTrue(record['attempts'][1]['refusal'])
         self.assertEqual(record['attempts'][1]['ids'],['C03'])
         self.assertIn('C03 scores 1번',record['attempts'][0]['error'])
+
+    def test_changed_caps_retry_only_the_invalid_ballot_with_its_track(self):
+        packets = []
+        maximum = dict(vote(), scores=[25,20,10,10,15,10,10])
+        def fake(key, query, ids):
+            packets.append(json.loads(query.splitlines()[-1]))
+            response = {cid:maximum for cid in ids}
+            if len(packets) == 1:
+                response['C03'] = dict(vote(), scores=[20,16,11,8,10,5,5])
+            return response
+        record = self.stage(fake)
+        self.assertEqual(packets, [{'candidates':self.cards}, {'candidates':{'C03':self.cards['C03']}}])
+        self.assertEqual(packets[1]['candidates']['C03']['track'], 'resource')
+        self.assertIn('C03 scores 3번 허용 범위 0~10점 이탈', record['attempts'][0]['error'])
+        self.assertEqual(record['votes'], {cid:maximum for cid in self.cards})
 
     def test_two_failures_stop_and_exceptions_stay_private(self):
         def fail(*args):
@@ -356,6 +373,7 @@ class Retry(unittest.TestCase):
             self.assertLessEqual(len(history),2)
             for ids,packet in history:
                 self.assertEqual(list(packet['candidates']),ids)
+                self.assertEqual(packet['candidates'], {cid:self.cards[cid] for cid in ids})
                 if stage==1:
                     self.assertEqual(set(packet),{'candidates'})
                 else:

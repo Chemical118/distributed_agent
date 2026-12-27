@@ -1,49 +1,9 @@
-"""Offline validation of one claim per candidate. Only the following keys are accepted.
+"""Offline final assessment of one AG2 claim. See EVIDENCE.md for the contract.
 
-* id (stable ID), claim (text), ncbi_checked (literal True), limitations
-  (nonempty list of texts), evidence (nonempty list), checks (optional dict).
-* Each evidence item has a unique id, kind, source (NCBI accession, bare DOI
-  or stable HTTPS URL), path (root-relative POSIX file), sha256 (64 hex
-  digits) and locator (e.g. "Table 2, rows 4-8"). IDs start with an ASCII
-  letter or digit and allow up to 128 ASCII letters, digits, . _ : or -.
-  Paths use up to 64 nonhidden components of ASCII letters, digits, _ -
-  and interior spaces or dots. Files must be nonempty, with no symlinks.
-* observation and independent_replication also require cohort (canonical ID of
-  the original participant pool, shared across ALL splits, or unknown when
-  unverifiable) and result, one of
-  unknown, measured_null, positive, negative. Use a common endpoint and direction
-  across the claim. Only observations may set training=True (default False).
-  Training rows describe inputs and never substantiate checks.
-* Other kinds are prior, model_prediction and review. These have no measured
-  result. model_prediction requires origin ag2_api, ag2_atlas or other.
-  API/Atlas outputs must be declared as predictions and cannot be training data
-  or stand in for a measured result, even under a second ID.
-* checks maps each passed check below to the ID of an item documenting it at
-  its locator. Omit failed or pending checks. A close_prior cites a prior,
-  independent_review cites a review by a separate validation agent or a human,
-  new_cohort and generalization cite independent_replication, all others cite
-  observations or replications. One artifact may document multiple checks.
-
-Rubric (100 points)
-  novelty 25 = close_prior comparison 10 + novel_difference beyond it 15
-  biological_importance 20 = demonstrated biological relevance
-  replication 20 = new_cohort with matching measured result
-  alternative_explanations 15 = controls 10 + falsification test survived 5
-  ag2_value 10 = ag2_gain over baseline with an AG2 prediction on file
-  generalization 10 = demonstrated transfer in an independent cohort
-                      (also requires new_cohort)
-
-Eligibility requires >=80, close_prior, controls, untouched holdout, leakage
-audit passed (leakage), selection accounted for (selection), multiplicity
-handled (multiplicity), new_cohort, falsification and independent_review.
-Replication needs a measured discovery, a known distinct cohort, source and file
-digest from every observation including training, and concordant measurements.
-Unknown is never a measured null. Review requires a separate artifact. URLs
-are compared by host and path, ignoring query/fragment except NCBI accessions.
-
-This checks structure and local bytes under a trusted POSIX data directory.
-Source identity, cohort labels, NCBI search, locator contents and passed checks
-are attestations for audit. No network requests or submitted scores are used.
+New submissions declare a track. Only snapshot replay may omit it. Checks
+cite verified local artifacts by ID. Source identity, study independence,
+the timing of registration and conclusions at locators require human or
+independent agent review. No network requests or submitted scores are used.
 """
 
 from __future__ import annotations
@@ -56,7 +16,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-__all__ = ["validate_candidate"]
+from .policy import TRACKS
+
+__all__ = ["TRACKS", "validate_candidate"]
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 _ACCESSION = re.compile(
@@ -67,7 +29,43 @@ _DOI = re.compile(r"10\.[0-9]{4,9}/[-._;()/:A-Za-z0-9]+")
 _OBS = "observation"
 _REP = "independent_replication"
 _EMPIRICAL = {_OBS, _REP}
+
+
+@dataclass(frozen=True)
+class _TrackTest:
+    contrast: str  # measured observation
+    external: str  # independent measurement of the registered contrast
+    requires_gain: bool = False
+
+
+_TESTS = {
+    "discovery": _TrackTest("discovery_result", "new_cohort"),
+    "model": _TrackTest("strong_controls", "model_gain", requires_gain=True),
+    "method": _TrackTest("prior_comparison", "method_superiority", requires_gain=True),
+    "interpretation": _TrackTest("alternative_contrast", "external_evidence"),
+    "resource": _TrackTest("incremental_utility", "independent_downstream_use", requires_gain=True),
+}
 _GATES = (
+    "close_prior",
+    "novel_difference",
+    "controls",
+    "holdout",
+    "leakage",
+    "selection",
+    "multiplicity",
+    "falsification",
+    "ag2_contribution",
+    "independent_review",
+)
+_KINDS = {
+    "close_prior": {"prior"},
+    "independent_review": {"review"},
+    "generalization": {_REP},
+}
+
+# Historical assessments are compared to stored scores and eligibility during
+# snapshot reconciliation. Preserve even the gate order and optional checks.
+_LEGACY_GATES = (
     "close_prior",
     "controls",
     "holdout",
@@ -78,17 +76,11 @@ _GATES = (
     "falsification",
     "independent_review",
 )
-_CHECKS = set(_GATES) | {
+_LEGACY_CHECKS = set(_LEGACY_GATES) | {
     "novel_difference",
     "biological_importance",
     "ag2_gain",
     "generalization",
-}
-_ALLOWED_KINDS = {
-    "close_prior": {"prior"},
-    "independent_review": {"review"},
-    "new_cohort": {_REP},
-    "generalization": {_REP},
 }
 
 
@@ -101,6 +93,8 @@ class _Evidence:
     result: str = "unknown"
     training: bool = False
     origin: str = ""
+    comparator: str = ""
+    ag2_prediction: str = ""
 
 
 def _fields(obj: dict, required: set[str], optional: set[str]) -> None:
@@ -193,16 +187,23 @@ def _digest(root: Path, path: str) -> str:
         raise ValueError("cannot safely read evidence file") from exc
 
 
-def _item(row: dict, root: Path, cache: dict[str, str]) -> _Evidence:
+def _item(row: dict, root: Path, cache: dict[str, str], track: str | None) -> _Evidence:
     kind = _text(row.get("kind"), "kind")
     required = {"id", "kind", "source", "path", "sha256", "locator"}
+    optional = {"training"}
     if kind in _EMPIRICAL:
         required.update({"cohort", "result"})
+        if track is not None and not row.get("training"):
+            optional.update({"comparator", "ag2_prediction"})
+    elif track is not None and kind == "preregistration":
+        required.update({"track", "cohort", "comparator"})
     elif kind == "model_prediction":
         required.add("origin")
     elif kind not in {"prior", "review"}:
         raise ValueError("invalid evidence kind")
-    _fields(row, required, {"training"})
+    _fields(row, required, optional)
+    if kind == "preregistration" and _text(row["track"], "track") != track:
+        raise ValueError("preregistered track differs from candidate track")
     _text(row["locator"], "locator")
     source = _source(row["source"])
     training = row.get("training", False)
@@ -215,7 +216,9 @@ def _item(row: dict, root: Path, cache: dict[str, str]) -> _Evidence:
         "other",
     ):
         raise ValueError("invalid prediction origin")
-    cohort = _id(row["cohort"]).lower() if kind in _EMPIRICAL else ""
+    cohort = _id(row["cohort"]).lower() if "cohort" in row else ""
+    comparator = _id(row["comparator"]) if "comparator" in row else ""
+    prediction = _id(row["ag2_prediction"]) if "ag2_prediction" in row else ""
     result = _text(row.get("result", "unknown"), "result")
     if result not in ("unknown", "measured_null", "positive", "negative"):
         raise ValueError("invalid measurement result")
@@ -227,27 +230,32 @@ def _item(row: dict, root: Path, cache: dict[str, str]) -> _Evidence:
         cache[path] = _digest(root, path)
     if cache[path] != digest:
         raise ValueError("sha256 mismatch")
-    return _Evidence(kind, source, digest, cohort, result, training, origin)
+    return _Evidence(
+        kind, source, digest, cohort=cohort, result=result, training=training,
+        origin=origin, comparator=comparator, ag2_prediction=prediction,
+    )
 
 
-def _score(items: dict[str, _Evidence], checks: dict) -> dict:
+def _supported(
+    items: dict[str, _Evidence],
+    checks: dict,
+    gates: tuple[str, ...],
+    kinds: dict[str, set[str]],
+    reasons: list[str],
+) -> dict[str, _Evidence]:
+    """Resolve checks and exclude unmeasured, overlapping or discordant evidence."""
     observations = [e for e in items.values() if e.kind == _OBS]
-    predictions = {e.digest for e in items.values() if e.origin in ("ag2_api", "ag2_atlas")}
-    if any(e.kind in _EMPIRICAL and e.digest in predictions for e in items.values()):
-        raise ValueError("AG2 output reused as training data or a measurement")
-
-    discovery = {e.result for e in observations if not e.training} - {"unknown"}
+    observed = {e.result for e in observations if not e.training} - {"unknown"}
     replication = {e.result for e in items.values() if e.kind == _REP} - {"unknown"}
     cohorts = {e.cohort for e in observations}
     sources = {e.source for e in observations}
     digests = {e.digest for e in observations}
-    reasons = []
-    passed = set()
+    supported = {}
     for name, ref in sorted(checks.items()):
         item = items.get(_id(ref))
         if item is None:
             raise ValueError(f"{name}: unknown evidence ID")
-        if item.kind not in _ALLOWED_KINDS.get(name, _EMPIRICAL):
+        if item.kind not in kinds.get(name, _EMPIRICAL):
             raise ValueError(f"{name}: wrong evidence kind")
         if item.training:
             raise ValueError(f"{name}: training data cannot support a check")
@@ -261,20 +269,40 @@ def _score(items: dict[str, _Evidence], checks: dict) -> dict:
                 or item.source in sources
                 or item.digest in digests
             ):
-                if name in _GATES:
+                if name in gates:
                     reasons.append(f"{name}: unknown cohort or shared cohort, source or file")
                 continue
-            if discovery != {item.result} or replication != discovery:
-                if name in _GATES:
+            if observed != {item.result} or replication != observed:
+                if name in gates:
                     reasons.append(f"{name}: requires concordant measured results")
                 continue
-        if item.kind == "review" and any(
-            e.kind != "review" and e.digest == item.digest for e in items.values()
+        if item.kind in {"review", "preregistration"} and any(
+            e.kind != item.kind and e.digest == item.digest for e in items.values()
         ):
-            reasons.append("independent_review: reused evidence file")
+            reasons.append(f"{name}: reused evidence file")
             continue
-        passed.add(name)
+        supported[name] = item
+    return supported
 
+
+def _assessment(
+    breakdown: dict[str, int], gates: tuple[str, ...], passed: set[str], reasons: list[str]
+) -> dict:
+    score = float(sum(breakdown.values()))
+    reasons.extend(f"unmet: {name}" for name in gates if name not in passed)
+    if score < 80:
+        reasons.append("score below 80")
+    return {"score": score, "eligible": not reasons, "reasons": reasons, "breakdown": breakdown}
+
+
+def _legacy_score(items: dict[str, _Evidence], checks: dict) -> dict:
+    predictions = {e.digest for e in items.values() if e.origin in ("ag2_api", "ag2_atlas")}
+    if any(e.kind in _EMPIRICAL and e.digest in predictions for e in items.values()):
+        raise ValueError("AG2 output reused as training data or a measurement")
+
+    reasons = []
+    kinds = {**_KINDS, "new_cohort": {_REP}}
+    passed = set(_supported(items, checks, _LEGACY_GATES, kinds, reasons))
     breakdown = {
         "novelty": 10 * ("close_prior" in passed)
         + 15 * ({"close_prior", "novel_difference"} <= passed),
@@ -284,18 +312,93 @@ def _score(items: dict[str, _Evidence], checks: dict) -> dict:
         "ag2_value": 10 * (bool(predictions) and "ag2_gain" in passed),
         "generalization": 10 * ({"new_cohort", "generalization"} <= passed),
     }
-    score = float(sum(breakdown.values()))
-    reasons.extend(f"unmet: {name}" for name in _GATES if name not in passed)
-    if score < 80:
-        reasons.append("score below 80")
-    return {"score": score, "eligible": not reasons, "reasons": reasons, "breakdown": breakdown}
+    return _assessment(breakdown, _LEGACY_GATES, passed, reasons)
+
+
+def _check_provenance(items: dict[str, _Evidence]) -> None:
+    # Check the whole submission, including unreferenced predictions and training
+    # inputs. A different ID, path or locator does not confer independence.
+    predictions = {key: e for key, e in items.items() if e.kind == "model_prediction"}
+    sources = {e.source for e in predictions.values()}
+    digests = {e.digest for e in predictions.values()}
+    training = {e.digest for e in items.values() if e.training}
+    for item in items.values():
+        if item.ag2_prediction and item.ag2_prediction not in predictions:
+            raise ValueError("ag2_prediction must reference a model_prediction")
+        if item.kind in _EMPIRICAL:
+            if item.source in sources or item.digest in digests:
+                raise ValueError("prediction reused as training data or a measurement")
+            if not item.training and item.digest in training:
+                raise ValueError("training file reused as a measurement")
+
+
+def _score(items: dict[str, _Evidence], checks: dict, test: _TrackTest) -> dict:
+    _check_provenance(items)
+    gates = (*_GATES, test.contrast, test.external)
+    kinds = {
+        **_KINDS,
+        "holdout": {"preregistration"},
+        test.contrast: {_OBS},
+        test.external: {_REP},
+    }
+    reasons = []
+    supported = _supported(items, checks, gates, kinds, reasons)
+    passed = set(supported)
+
+    # Bind both stages to the same control and the external result to the
+    # prespecified test pool. A held-out split retains its original pool ID.
+    plan = supported.get("holdout")
+    for name in ("controls", test.contrast, test.external):
+        item = supported.get(name)
+        if item is None:
+            continue
+        if not item.comparator or item.comparator.lower() == "unknown":
+            reasons.append(f"{name}: measured comparison required")
+            passed.remove(name)
+        elif plan and item.comparator != plan.comparator:
+            reasons.append(f"{name}: comparator differs from preregistration")
+            passed.remove(name)
+        elif test.requires_gain and name != "controls" and item.result != "positive":
+            reasons.append(f"{name}: measured improvement required")
+            passed.remove(name)
+    if plan and test.external in supported and supported[test.external].cohort != plan.cohort:
+        reasons.append("holdout: external result differs from preregistered pool")
+        passed.remove("holdout")
+        passed.discard(test.external)
+
+    # The prediction is a linked input to the comparison. Only the measured
+    # evidence supports contribution, regardless of whether AG2 won.
+    if contribution := supported.get("ag2_contribution"):
+        prediction = items.get(contribution.ag2_prediction)
+        if not prediction or prediction.origin not in ("ag2_api", "ag2_atlas"):
+            reasons.append("ag2_contribution: linked AG2 prediction required")
+            passed.remove("ag2_contribution")
+
+    validated = (
+        {test.contrast, test.external} <= passed
+        and supported[test.contrast].comparator == supported[test.external].comparator
+    )
+    breakdown = {
+        "originality": 10 * ("close_prior" in passed) + 15 * ("novel_difference" in passed),
+        "impact": 20 * ("impact" in passed),
+        "independent_validation": 20 * validated,
+        "competing_explanations": 10 * ("controls" in passed) + 5 * ("falsification" in passed),
+        "ag2_contribution": 10 * ("ag2_contribution" in passed),
+        "generalization": 10 * (validated and "generalization" in passed),
+    }
+    return _assessment(breakdown, gates, passed, reasons)
 
 
 def validate_candidate(record: dict, root: Path) -> dict:
-    """Return a JSON-safe assessment. Raise ValueError for malformed evidence."""
+    """Return a JSON-safe assessment. Only omitted track selects legacy replay."""
     if not isinstance(root, Path):
         raise ValueError("expected a pathlib.Path for root")
-    _fields(record, {"id", "claim", "ncbi_checked", "limitations", "evidence"}, {"checks"})
+    _fields(record, {"id", "claim", "ncbi_checked", "limitations", "evidence"}, {"checks", "track"})
+    track = None
+    if "track" in record:
+        track = _text(record["track"], "track")
+        if track not in TRACKS:
+            raise ValueError("unknown track")
     _id(record["id"])
     _text(record["claim"], "claim")
     if record["ncbi_checked"] is not True:
@@ -306,7 +409,11 @@ def validate_candidate(record: dict, root: Path) -> dict:
     for limitation in record["limitations"]:
         _text(limitation, "limitation")
     checks = record.get("checks", {})
-    _fields(checks, set(), _CHECKS)
+    test = _TESTS[track] if track is not None else None
+    if test is None:
+        _fields(checks, set(), _LEGACY_CHECKS)
+    else:
+        _fields(checks, set(), {*_GATES, test.contrast, test.external, "impact", "generalization"})
     items: dict[str, _Evidence] = {}
     cache: dict[str, str] = {}
     for row in record["evidence"]:
@@ -315,5 +422,7 @@ def validate_candidate(record: dict, root: Path) -> dict:
         key = _id(row.get("id"))
         if key in items:
             raise ValueError("duplicate evidence ID")
-        items[key] = _item(row, root, cache)
-    return _score(items, checks)
+        items[key] = _item(row, root, cache, track)
+    if test is None:
+        return _legacy_score(items, checks)
+    return _score(items, checks, test)

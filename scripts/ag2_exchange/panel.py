@@ -23,7 +23,7 @@ if str(BASE) not in sys.path:
     sys.path.insert(0,str(BASE))
 from exchange import Exchange,KST,atomic,checked_dir,cycle,dump,stamp
 from review_cli import MODELS, ROUND_LIMIT, ReviewError, ReviewRefusal, validate_vote, run
-from submission import blind, collect, prompt, missing_teams
+from submission import RUBRIC, blind, collect, prompt, missing_teams
 from reporting import render
 
 FIRST=dt.date(2026,12,27)
@@ -36,6 +36,11 @@ def now():
 
 def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
+
+def require_rubric(record):
+    # Both generations use seven scores. Bounds alone cannot identify the contract.
+    if record.get('rubric') != [list(item) for item in RUBRIC]:
+        raise ValueError(f"{record['day']} 심사 배점이 다르므로 자동 재채점하지 않습니다.")
 
 def read(p):
     if p.is_symlink() or p.stat().st_size>8_000_000:
@@ -440,8 +445,10 @@ def daily(box,clock,*,launch=start_window,limit=ROUND_LIMIT):
             if not (box.history/(slot+'.json')).exists():
                 notes.append('같은 회차의 정기 공유 파일을 확인하지 못했습니다.')
             notes.append('심사 질문은 세션명과 로컬 경로를 제외하고 동일하게 제시합니다. 제출팀과 원자료 경로는 보고서에만 표시합니다.')
-            atomic(manifest,dump(dict(candidates=cands,notices=notes,slot=slot,day=day,started=stamp(local))))
+            atomic(manifest,dump(dict(candidates=cands,notices=notes,slot=slot,day=day,
+                                      rubric=RUBRIC,started=stamp(local))))
         rec=read(manifest)
+        require_rubric(rec)
         cands=rec['candidates']; notes=rec['notices']; slot=rec['slot']
         initial=render(day,slot,cands,[{},{}],[{},{}],notes,final=False)
         atomic(folder/'draft.md',initial)
@@ -491,6 +498,7 @@ def main():
         folder=checked_dir(box.base/'run'/args.ymd)
         if not (folder/'submission.json').is_file():
             raise SystemExit('no submission')
+        require_rubric(read(folder/'submission.json'))
         worker(folder,args.name)
 
 if __name__=='__main__':

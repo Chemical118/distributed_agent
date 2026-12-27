@@ -1,0 +1,9 @@
+{
+  "direction": {
+    "F": {"model": "anthropic/claude-fable-5-2", "reasoning_effort": "high"},
+    "A": {"model": "gpt-6.3-astra", "reasoning_effort": "max"},
+    "O": {"model": "anthropic/claude-opus-5-6", "reasoning_effort": "xhigh"}
+  },
+  "verification": {"model": "anthropic/claude-opus-5-6", "reasoning_effort": "xhigh"},
+  "verification_fallback": {"model": "gpt-6.3-astra", "reasoning_effort": "high"}
+}

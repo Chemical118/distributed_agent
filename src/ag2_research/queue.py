@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from importlib.resources import files
 from pathlib import Path
 
+from . import orders as model_orders
 from .evidence import validate_candidate
 from .policy import (
     HEAD_SET,
@@ -20,10 +21,11 @@ from .policy import (
     REPORT_HOURS,
     ROLES,
     SUBDIRS,
+    TRACKS,
+    TRACK_LABELS,
     checked_root,
     digest,
     encode,
-    has_next,
     identity,
     inside,
     packet,
@@ -96,6 +98,7 @@ def _normalize(root: Path, spec: dict) -> dict:
         "role",
         "heads",
         "question",
+        "track",
         "after",
         "inputs",
     }:
@@ -112,6 +115,8 @@ def _normalize(root: Path, spec: dict) -> dict:
             raise ValueError("duplicate list entry")
     if not heads or set(heads) - HEAD_SET:
         raise ValueError("unrecognized or missing output head")
+    if "track" in spec and spec["track"] not in TRACKS:
+        raise ValueError("unrecognized contribution track")
     return dict(
         id=job,
         role=role,
@@ -119,6 +124,7 @@ def _normalize(root: Path, spec: dict) -> dict:
         heads=sorted(heads),
         after=sorted(identity(x) for x in after),
         inputs={p: digest(_input(root, p)) for p in inputs},
+        **({"track": spec["track"]} if "track" in spec else {}),
     )
 
 
@@ -178,6 +184,13 @@ class Queue:
         finally:
             db.close()
 
+    def historic_seed_ids(self) -> set[str]:
+        """Never replace an assignment issued under an older policy, including failures."""
+        with self._transaction() as db:
+            if not db.execute("SELECT 1 FROM meta WHERE key IN ('v1_revision','v2_revision','v3_revision')").fetchone():
+                return set()
+            return {row[0] for row in db.execute("SELECT id FROM tasks")}
+
     def add(self, specs: list[dict]) -> dict:
         if not isinstance(specs, list) or not specs:
             raise ValueError("expected a nonempty JSON array of tasks in prerequisite order")
@@ -199,6 +212,14 @@ class Queue:
                 )
                 added.append(job["id"])
         return {"added": added, "total_submitted": len(jobs)}
+
+    def record_order(self, order: dict) -> dict:
+        with self._transaction(write=True) as db:
+            return model_orders.record(db, order)
+
+    def orders(self) -> dict:
+        with self._transaction() as db:
+            return model_orders.describe(db)
 
     def claim(self, count=1, job_id=None) -> list[dict]:
         if count < 1 or count > LIMIT:
@@ -235,6 +256,7 @@ class Queue:
                 elif len(overflow) < remaining:
                     overflow.append((row, spec))
 
+            ledger = model_orders.load(db)
             for row, spec in (preferred + overflow)[:remaining]:
                 job = spec["id"]
                 files = []
@@ -255,7 +277,16 @@ class Queue:
                 if any(folder.iterdir()):
                     raise ValueError(f"refusing to overwrite nonempty {folder}")
                 ticket = secrets.token_hex(16)
-                assignment = packet(spec, folder, number, files)
+                steps = model_orders.route_for(
+                    db, ledger, job, spec["role"], first_claim=number == 1
+                )
+                if steps is None:
+                    assignment = packet(spec, folder, number, files)
+                else:
+                    if not 1 <= number <= len(steps):
+                        raise ValueError(f"no attempt {number} for {job}")
+                    assignment = packet(spec, folder, 1, files)
+                    assignment["model"], assignment["reasoning_effort"] = steps[number - 1]
                 db.execute("UPDATE tasks SET state='active', attempts=? WHERE id=?", (number, job))
                 db.execute(
                     "INSERT INTO attempts(ticket,task,number,model,effort,started) VALUES(?,?,?,?,?,?)",
@@ -299,7 +330,7 @@ class Queue:
             ).fetchone()[0]
             if cause == "blocked":
                 state = "blocked"
-            elif has_next(role, row["number"], row["model"], row["effort"]):
+            elif model_orders.can_retry(db, role, row):
                 state = "queued"
             else:
                 state = "failed"
@@ -313,6 +344,9 @@ class Queue:
     def complete(self, ticket: str):
         with self._transaction() as db:
             row = self._active(db, ticket)
+            declared = db.execute(
+                "SELECT json_extract(spec,'$.track') FROM tasks WHERE id=?", (row["task"],)
+            ).fetchone()[0]
         if not row["agent"]:
             raise ValueError("record the actual agent ID first")
         job = row["task"]
@@ -342,6 +376,9 @@ class Queue:
         state = {"blocked": "blocked", "negative": "negative"}.get(disposition, "done")
         grade, label = {}, None
         if disposition == "candidate":
+            if (declared not in TRACKS or not isinstance(data["candidate"], dict)
+                    or data["candidate"].get("track") != declared):
+                raise ValueError("candidate track must match the predeclared task track")
             grade = validate_candidate(data["candidate"], self.root)
             label = data["candidate"]["id"]
         with self._transaction(write=True) as db:
@@ -355,8 +392,9 @@ class Queue:
                     """SELECT 1 FROM tasks t JOIN attempts a ON t.id=a.task
                     WHERE t.state='done' AND a.outcome='report' AND a.agent<>?
                     AND json_extract(t.spec,'$.role')='verification' AND t.report_hash=?
+                    AND json_extract(t.spec,'$.track')=?
                     AND json_extract(t.result,'$.verified_candidate_id')=?""",
-                    (row["agent"], review["sha256"].lower(), label),
+                    (row["agent"], review["sha256"].lower(), declared, label),
                 ).fetchone()
                 if not verified:
                     raise ValueError("need an independent verification report on record")
@@ -385,7 +423,8 @@ class Queue:
             jobs = [
                 dict(r)
                 for r in db.execute("""SELECT id, state, attempts, candidate,score,eligible,
-                json_extract(spec,'$.role') role, json_extract(result,'$.summary') summary FROM tasks ORDER BY rowid""")
+                json_extract(spec,'$.role') role, json_extract(spec,'$.track') track,
+                json_extract(result,'$.summary') summary FROM tasks ORDER BY rowid""")
             ]
             history = [dict(r) for r in db.execute("SELECT * FROM attempts ORDER BY rowid")]
             last = db.execute("SELECT value FROM meta WHERE key='last_report'").fetchone()
@@ -413,9 +452,22 @@ class Queue:
             "",
             f"작업 상태 `{encode(snapshot['counts'])}`",
             "",
+            "## 주된 기여별 누적 현황",
+            "",
+            "| 기여 유형 | 작업 | 완료 | 음성 | 정식 후보 | 집중 검토 가능 |",
+            "|---|---:|---:|---:|---:|---:|",
         ]
+        for track, label in [*TRACK_LABELS.items(), (None, "미지정·기존 탐색")]:
+            rows = [j for j in snapshot["jobs"] if j["track"] == track]
+            lines.append(f"| {label} | {len(rows)} | {sum(j['state']=='done' for j in rows)} | "
+                         f"{sum(j['state']=='negative' for j in rows)} | "
+                         f"{sum(bool(j['candidate']) for j in rows)} | {sum(bool(j['eligible']) for j in rows)} |")
+        lines.extend(["", "유형은 사전 등록값이다. 작업 수에는 문헌 조사와 검산이 포함된다.",
+                      "메인 요약에 AG2 출력과 비교 대상, 새 독립 근거, 모델 개선 가설 및 다음 진행·보류 근거를 남긴다.",
+                      "", "## 작업 내역", ""])
         for job in snapshot["jobs"]:
-            lines.append(f"- {job['id']} ({job['state']}) {job['summary'] or ''}")
+            track = TRACK_LABELS.get(job["track"], "탐색")
+            lines.append(f"- {job['id']} ({job['state']}) [{track}] {job['summary'] or ''}")
         lines.extend(["", "## 중단 및 대체 호출", ""])
         for attempt in snapshot["failures"]:
             lines.append(
@@ -439,7 +491,7 @@ class Queue:
             rows = db.execute(
                 """SELECT id, candidate, score, eligible,
                 json_extract(result,'$.summary') summary, json_extract(result,'$.sources') sources,
-                json_extract(spec,'$.heads') heads, attempts FROM tasks
+                json_extract(spec,'$.heads') heads, json_extract(spec,'$.track') track, attempts FROM tasks
                 WHERE state IN ('done','negative') AND instr(lower(report||spec||result),lower(?))>0
                 ORDER BY eligible DESC, score DESC, id LIMIT ?""",
                 (text, limit),

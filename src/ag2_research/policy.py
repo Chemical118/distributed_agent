@@ -23,6 +23,8 @@ ROUTES = {
 POOL = {"survey": 5, "analysis": 5, "discovery": 3, "review": 3}
 LIMIT = sum(POOL.values())
 REPORT_HOURS = 12
+TRACKS = ("discovery", "model", "method", "interpretation", "resource")
+TRACK_LABELS = dict(zip(TRACKS, ("생물학적 발견", "모델 개선", "방법론", "해석·평가", "연구 자원"), strict=True))
 # A pool sets a soft target. All ready work shares the global concurrency limit.
 ROLES = {
     "survey": (
@@ -158,7 +160,7 @@ def _role_profile(role: str) -> dict:
 
 def profile() -> dict:
     return {
-        "schema": 3,
+        "schema": 4,
         "main": MAIN,
         "parallel_limit": LIMIT,
         "pools": POOL,
@@ -166,7 +168,7 @@ def profile() -> dict:
         "report_hours": REPORT_HOURS,
         "heads": HEADS,
         "paper_only": ["BULK_GENE_EXPRESSION"],
-        "priority_percent": {"discovery": 50, "atlas": 25, "explanation": 15, "model": 10},
+        "contribution_tracks": list(TRACKS),
         "roles": {role: _role_profile(role) for role in ROLES},
     }
 
@@ -174,6 +176,11 @@ def profile() -> dict:
 def packet(spec: dict, folder: Path, attempt: int, inputs: list[Path]) -> dict:
     role = spec["role"]
     message = f"""Your role is {role}. {ROLES[role][2]}
+Primary contribution: {spec.get('track', 'exploratory')}. Discovery, model improvement,
+methods, interpretation/evaluation and resources are equally eligible. No field quotas.
+Where relevant, identify which AG2 output matters, what would change without AG2,
+the strongest non-AG2 comparison, and the independent test that could overturn the claim.
+An informative model limitation can be a contribution. A marginal score gain alone cannot.
 Work independently. Do not delegate. Write only under {folder}. No GPU, paid services,
 VM control or credentials. Only use assigned public inputs, the supplied reading
 packets and permitted public sources. When provided, primary.json lists original files and cached index paths. Use the named sources and verified text parts directly. No prior project folders or unassigned work.
@@ -188,7 +195,8 @@ Write report.md with citations, exact sources, limitations and a follow-up crite
 in Korean. Also write result.json as an object containing summary (nonempty text),
 disposition (report, negative, blocked, or candidate), and sources (list of stable
 identifiers with precise locators, required unless blocked). A candidate also needs a
-candidate object conforming to the evidence contract. Use report for early leads.
+candidate object conforming to the evidence contract with the same predeclared track.
+Use report for early leads or tasks with no declared track.
 If independently verifying a specific candidate, include verified_candidate_id in a
 report result only when its evidence and calculations pass. Otherwise state gaps.
 Return the two paths and any gaps."""

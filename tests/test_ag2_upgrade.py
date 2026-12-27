@@ -1,20 +1,37 @@
-"""Offline upgrades and live v2 route changes preserve earlier work."""
+"""Offline and live policy upgrades preserve earlier work and active tickets."""
 
 import fcntl
 import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 from ag2_research.policy import FABLE, PROJECT, digest, profile
 from ag2_research.queue import Queue, initialize
-from ag2_research.upgrade import upgrade
+from ag2_research.upgrade import _replace, upgrade
 
 OLD = "1" * 40
 NEW = "2" * 40
 PRIOR = b"prior session instructions\n"
+
+
+def v3_profile():
+    current = profile()
+    return {
+        "schema": 3,
+        "main": current["main"],
+        "parallel_limit": 16,
+        "pools": {"survey": 5, "analysis": 5, "discovery": 3, "review": 3},
+        "borrow_unused_slots": True,
+        "report_hours": 12,
+        "heads": current["heads"],
+        "paper_only": ["BULK_GENE_EXPRESSION"],
+        "priority_percent": {"discovery": 50, "atlas": 25, "explanation": 15, "model": 10},
+        "roles": current["roles"],
+    }
 
 
 class UpgradeTests(unittest.TestCase):
@@ -35,15 +52,36 @@ class UpgradeTests(unittest.TestCase):
         self.jobs.fail(first["ticket"], "failed", "mock")
         self.guide = self.root / "AGENTS.md"
         self.cfg = self.root / "config/profile.json"
-        self.previous = b'{"schema":1,"parallel_limit":12}\n'
-        self.cfg.write_bytes(self.previous)
+        self.new_guide = self.guide.read_bytes()
+        self.new_profile = self.cfg.read_bytes()
         self.guide.write_bytes(PRIOR)
-        with sqlite3.connect(self.jobs.path) as db:
-            db.execute("UPDATE meta SET value=? WHERE key='profile'", (digest(self.cfg),))
+        self.install_profile(b'{"schema":1,"parallel_limit":12}\n')
         self.before = self.jobs.status()
 
-    def migrate(self):
-        return upgrade(self.root, OLD, NEW, PRIOR)
+    def install_profile(self, data):
+        self.previous = data
+        self.cfg.write_bytes(data)
+        with sqlite3.connect(self.jobs.path) as db:
+            db.execute("UPDATE meta SET value=? WHERE key='profile'", (digest(self.cfg),))
+
+    def active_v3(self):
+        previous = v3_profile()
+        self.install_profile((json.dumps(previous, indent=2) + "\n").encode())
+        with patch("ag2_research.queue.profile", return_value=previous):
+            retry, fresh = self.jobs.claim(2)
+        self.jobs.bind(retry["ticket"], "in-flight")
+        return retry, fresh
+
+    def contents(self, path=None):
+        with closing(sqlite3.connect(path or self.jobs.path)) as db:
+            return {
+                "meta": dict(db.execute("SELECT key,value FROM meta")),
+                "tasks": db.execute("SELECT rowid,* FROM tasks ORDER BY rowid").fetchall(),
+                "attempts": db.execute("SELECT rowid,* FROM attempts ORDER BY rowid").fetchall(),
+            }
+
+    def migrate(self, *, live=False):
+        return upgrade(self.root, OLD, NEW, PRIOR, live=live)
 
     def test_preserves_and_rebinds_only_new_receipts(self):
         with self.assertRaisesRegex(ValueError, "migrate"):
@@ -55,13 +93,10 @@ class UpgradeTests(unittest.TestCase):
         backup = Path(result["backup"])
         self.assertEqual((backup / "profile.json").read_bytes(), self.previous)
         self.assertEqual((backup / "AGENTS.md").read_bytes(), PRIOR)
+        previous = self.contents(backup / "jobs.sqlite3")
+        current = self.contents()
         for table in ("tasks", "attempts"):
-            with (
-                sqlite3.connect(backup / "jobs.sqlite3") as old,
-                sqlite3.connect(self.jobs.path) as new,
-            ):
-                sql = f"select * from {table} order by rowid"
-                self.assertEqual(old.execute(sql).fetchall(), new.execute(sql).fetchall())
+            self.assertEqual(previous[table], current[table])
         self.assertEqual(json.loads(self.cfg.read_bytes()), profile())
         self.assertFalse(self.migrate()["changed"])
         initialize(self.root, NEW)
@@ -94,7 +129,6 @@ class UpgradeTests(unittest.TestCase):
             self.migrate()
         self.assertEqual(self.guide.read_text(), "local edits")
         self.guide.write_bytes(PRIOR)
-        from ag2_research.upgrade import _replace
 
         def fail_once(path, data):
             if path == self.cfg and data != self.previous:
@@ -111,14 +145,13 @@ class UpgradeTests(unittest.TestCase):
         self.assertTrue(self.migrate()["changed"])
 
     def test_live_v2_preserves_existing_fable_and_retries_new_sonnet(self):
-        previous = profile()
+        previous = v3_profile()
         previous["schema"] = 2
         for role in ("survey", "inventory", "direction"):
             entry = previous["roles"][role]
             entry["fallback"] = entry.pop("second_fallback")
-        self.cfg.write_text(json.dumps(previous))
+        self.install_profile(json.dumps(previous).encode())
         with sqlite3.connect(self.jobs.path) as db:
-            db.execute("UPDATE meta SET value=? WHERE key='profile'", (digest(self.cfg),))
             db.execute("INSERT INTO meta VALUES('v1_revision','legacy')")
             db.execute("UPDATE tasks SET attempts=2,state='active' WHERE id='retry'")
             db.execute(
@@ -146,3 +179,188 @@ class UpgradeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unchanged v2"):
             upgrade(self.root, OLD, NEW, PRIOR, live=True)
         self.assertEqual(self.jobs.status(), self.before)
+
+    def test_live_v3_preserves_tickets_history_and_prior_migrations(self):
+        retry, fresh = self.active_v3()
+        legacy = {
+            "v1_revision": "a" * 40,
+            "v1_last_attempt_rowid": "0",
+            "v2_revision": "b" * 40,
+            "v2_last_attempt_rowid": "1",
+            "last_report": "12345",
+        }
+        with sqlite3.connect(self.jobs.path) as db:
+            db.executemany("INSERT INTO meta VALUES(?, ?)", legacy.items())
+        earlier = self.root / "checkpoints" / f"policy-{'b' * 12}-{OLD[:12]}"
+        earlier.mkdir()
+        (earlier / "profile.json").write_bytes(b"earlier backup")
+        before = self.contents()
+        status = self.jobs.status()
+        self.assertEqual(status["counts"], {"active": 2})
+        with self.assertRaisesRegex(ValueError, "drain"):
+            self.migrate()
+        with (self.root / ".coordinator.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = self.migrate(live=True)
+            self.assertEqual(self.migrate(live=True), {"changed": False, "revision": NEW})
+
+        self.assertEqual(result["previous_attempts_through"], 3)
+        self.assertEqual(self.jobs.status(), {**status, "revision": NEW})
+        backup = Path(result["backup"])
+        self.assertEqual((earlier / "profile.json").read_bytes(), b"earlier backup")
+        self.assertEqual((backup / "profile.json").read_bytes(), self.previous)
+        self.assertEqual((backup / "AGENTS.md").read_bytes(), PRIOR)
+        self.assertEqual(self.contents(backup / "jobs.sqlite3"), before)
+        meta = {
+            **before["meta"],
+            "revision": NEW,
+            "profile": digest(self.cfg),
+            "v3_revision": OLD,
+            "v3_last_attempt_rowid": "3",
+        }
+        self.assertEqual(self.contents(), {**before, "meta": meta})
+        self.assertEqual(self.guide.read_bytes(), self.new_guide)
+        self.assertEqual(self.cfg.read_bytes(), self.new_profile)
+        current = json.loads(self.new_profile)
+        self.assertEqual(current.pop("schema"), 4)
+        self.assertCountEqual(
+            current.pop("contribution_tracks"),
+            ["discovery", "model", "method", "interpretation", "resource"],
+        )
+        prior = v3_profile()
+        del prior["schema"], prior["priority_percent"]
+        self.assertEqual(current, prior)
+
+        self.jobs.bind(fresh["ticket"], "after-upgrade")
+        self.assertEqual(self.jobs.fail(retry["ticket"], "failed", "mock")["state"], "queued")
+        (last,) = self.jobs.claim()
+        self.assertEqual(last["spawn"]["model"], FABLE)
+        self.assertEqual(last["spawn"]["reasoning_effort"], "medium")
+        self.assertFalse(self.migrate(live=True)["changed"])
+        self.assertEqual(self.contents()["meta"], meta)
+        self.assertEqual(self.contents(backup / "jobs.sqlite3"), before)
+
+    def test_v3_rejects_altered_and_malformed_profiles_even_with_matching_digest(self):
+        prior = v3_profile()
+        changed = [
+            {"priority_percent": {**prior["priority_percent"], "atlas": 24, "model": 11}},
+            {"contribution_tracks": ["discovery"]},
+            {"parallel_limit": 17},
+            {"roles": {**prior["roles"], "survey": prior["roles"]["reading"]}},
+            {"borrow_unused_slots": 1},
+            {"schema": 3.0},
+        ]
+        invalid = [json.dumps({**prior, **fields}).encode() for fields in changed]
+        invalid += [
+            b'{"schema":2,' + json.dumps(prior).encode()[1:],
+            b'{"schema":true}',
+            b"[]",
+            b"null",
+            b"{",
+        ]
+        for data in invalid:
+            with self.subTest(data=data[:80]):
+                self.install_profile(data)
+                before = self.contents()
+                for live in (True, False):
+                    with self.assertRaises(ValueError):
+                        self.migrate(live=live)
+                self.assertEqual(self.cfg.read_bytes(), data)
+                self.assertEqual(self.guide.read_bytes(), PRIOR)
+                self.assertEqual(self.contents(), before)
+        self.assertFalse(any((self.root / "checkpoints").iterdir()))
+
+    def test_v3_requires_exact_pinned_bytes_before_first_checkpoint(self):
+        self.install_profile(json.dumps(v3_profile()).encode())
+        self.cfg.write_bytes(self.previous + b"\n")
+        with self.assertRaises(ValueError):
+            self.migrate(live=True)
+        self.assertEqual(self.cfg.read_bytes(), self.previous + b"\n")
+        self.cfg.write_bytes(self.previous)
+        for guide in (b"local instructions", self.new_guide):
+            self.guide.write_bytes(guide)
+            with self.assertRaises(ValueError):
+                self.migrate(live=True)
+            self.assertEqual(self.guide.read_bytes(), guide)
+        self.assertFalse(any((self.root / "checkpoints").iterdir()))
+        self.guide.write_bytes(PRIOR)
+        self.assertTrue(self.migrate()["changed"])
+
+    def test_live_v3_rollback_holds_writer_lock_and_retry_keeps_later_work(self):
+        _, fresh = self.active_v3()
+        before = self.contents()
+        writes = []
+
+        def interrupt(path, data):
+            with closing(sqlite3.connect(self.jobs.path, timeout=0)) as writer:
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    writer.execute("BEGIN IMMEDIATE")
+            _replace(path, data)
+            writes.append(path)
+            if path == self.cfg and data == self.new_profile:
+                raise OSError("interrupted after both renames")
+
+        with (
+            patch("ag2_research.upgrade._replace", side_effect=interrupt),
+            self.assertRaisesRegex(OSError, "interrupted"),
+        ):
+            self.migrate(live=True)
+        self.assertEqual(writes, [self.guide, self.cfg, self.cfg, self.guide])
+        self.assertEqual(self.contents(), before)
+        self.assertEqual(self.cfg.read_bytes(), self.previous)
+        self.assertEqual(self.guide.read_bytes(), PRIOR)
+
+        self.jobs.bind(fresh["ticket"], "bound-after-rollback")
+        updated = self.jobs.status()
+        # Reproduce a process exit just after the instructions were replaced.
+        self.guide.write_bytes(self.new_guide)
+        backup = Path(self.migrate(live=True)["backup"])
+        self.assertEqual(self.contents(backup / "jobs.sqlite3"), before)
+        self.assertEqual(self.jobs.status(), {**updated, "revision": NEW})
+
+    def test_live_v3_interrupt_after_commit_leaves_new_files_and_allows_retry(self):
+        self.active_v3()
+        connect = sqlite3.connect
+
+        class InterruptAfterCommit(sqlite3.Connection):
+            def commit(self):
+                super().commit()
+                raise KeyboardInterrupt
+
+        def interrupted_connection(path, **kwargs):
+            if str(path).endswith("?mode=rw"):
+                kwargs["factory"] = InterruptAfterCommit
+            return connect(path, **kwargs)
+
+        with (
+            patch("ag2_research.upgrade.sqlite3.connect", side_effect=interrupted_connection),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.migrate(live=True)
+        self.assertEqual(self.migrate(live=True), {"changed": False, "revision": NEW})
+        self.assertEqual(self.jobs.status()["counts"], {"active": 2})
+
+    def test_live_v3_recovery_after_both_swaps_checks_original_checkpoint(self):
+        self.active_v3()
+        before = self.contents()
+        with (
+            patch("ag2_research.upgrade._replace", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self.migrate(live=True)
+        (backup,) = (self.root / "checkpoints").iterdir()
+        self.guide.write_bytes(self.new_guide)
+        self.cfg.write_bytes(self.new_profile)
+        for name in ("profile.json", "AGENTS.md", "jobs.sqlite3"):
+            with self.subTest(name=name):
+                path = backup / name
+                saved = path.read_bytes()
+                path.write_bytes(b"modified")
+                with self.assertRaises((ValueError, sqlite3.DatabaseError)):
+                    self.migrate(live=True)
+                self.assertEqual(path.read_bytes(), b"modified")
+                self.assertEqual(self.contents(), before)
+                path.write_bytes(saved)
+        self.assertTrue(self.migrate(live=True)["changed"])
+        self.assertEqual(self.contents(backup / "jobs.sqlite3"), before)
+        self.assertEqual(self.jobs.status()["counts"], {"active": 2})

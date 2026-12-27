@@ -23,12 +23,12 @@ def initial_tasks() -> list[dict]:
         (
             "cross-context",
             ["single_cell", "transcription"],
-            "Generate independent biological explanations for context-dependent contrasts.",
+            "Distinguish shared signal from context-specific information using a matched AG2 baseline and independent measurements.",
         ),
         (
             "cross-layer",
             ["chromatin", "splicing"],
-            "Generate independent observations that could distinguish cross-layer coupling from measurement biases.",
+            "Identify a cross-layer question requiring two AG2 heads, and how an independent control could expose measurement bias.",
         ),
     ):
         jobs.append(
@@ -43,11 +43,11 @@ def initial_tasks() -> list[dict]:
     for name, brief in (
         (
             "prior-art",
-            "Examine high-impact biological discoveries using large predictive atlases, including AlphaFold Kinome. Identify decisive external tests and limits on transfer to AG2.",
+            "Compare influential discoveries, models, methods, benchmarks and reusable resources including AlphaFold Kinome. Identify decisive external tests and limits on transfer to AG2.",
         ),
         (
             "cs-methods",
-            "Examine recent CS conference papers for testable model improvements on independently measured data. Include simple baselines and leakage controls. This is a secondary aim.",
+            "Study recent CS conference methods for generalizable model improvements on a named AG2 output. Specify a strong baseline, leakage controls and an external test on independent measurements.",
         ),
     ):
         jobs.append(
@@ -94,7 +94,10 @@ def seed(queue):
             originals.append(metadata)
         with packet.open("x") as file:
             file.write(encode(originals) + "\n")
-    tasks = initial_tasks()
+    previous = queue.historic_seed_ids()
+    tasks = [job for job in initial_tasks() if job["id"] not in previous]
+    if not tasks:
+        return {"added": [], "total_submitted": 0}
     for task in tasks:
         task["inputs"] = ["literature/primary.json"]
     return queue.add(tasks)

@@ -4,6 +4,8 @@ import re
 from dataclasses import dataclass
 from fractions import Fraction
 
+from submission import RUBRIC as _RUBRIC
+
 
 _REVIEWERS = {
     "neon": ("Neon", "agy Gemini 4 Neon xhigh"),
@@ -13,15 +15,6 @@ _REVIEWERS = {
 }
 _FAMILIES = (("neon",), ("astra",), ("fable", "opus"))
 _TEAMS = ("ag_toy", "ag_toy_dist_run")
-_RUBRIC = (
-    ("독창성", 25),
-    ("생물학적 중요성", 20),
-    ("실증 근거", 15),
-    ("독립 검증 가능성", 15),
-    ("AG2 기여도", 10),
-    ("일반화", 10),
-    ("추가 연구 실현 가능성", 5),
-)
 _CONFIDENCE = {"high": "높음", "medium": "보통", "low": "낮음"}
 _ESCAPES = str.maketrans({
     **{ch: "\\" + ch for ch in r"\`*_{}[]()#+!|~=^$:@"},
@@ -261,6 +254,8 @@ def _comments(t, key):
 def _detail(cid, candidate, t):
     yield f"### {_md(cid)} · {_md(candidate['title'])}"
     yield ""
+    if "track" in candidate:
+        yield f"- **기여 트랙** {_md(candidate['track'])}"
     for field, label in (("question", "연구 질문"), ("evidence", "공개 근거"),
                          ("limits", "한계"), ("overlap", "출처 중복"),
                          ("source", "원자료 위치"), ("request", "후속 질문")):
@@ -305,7 +300,13 @@ def render(day, slot, candidates, rounds, errors, notices, *, final=True, joined
         return "\n".join(lines)
 
     lines.extend(_summary(tallies, candidates))
-    lines.extend(["## 심사위원과 반영 기준", ""])
+    lines.extend([
+        "## 심사위원과 반영 기준",
+        "",
+        "AG2를 공통 연구 축으로 다섯 트랙을 동등하게 평가합니다. 트랙을 생략하면 제안 내용에 따라 판단합니다. "
+        "실증 근거와 독립 검증 가능성은 각각 최대 10점입니다. AG2가 도움이 되지 않는 조건을 밝히는 연구도 인정합니다.",
+        "",
+    ])
     lines.extend(f"- **{name}** {model}" for name, model in _REVIEWERS.values())
     rule = "2차가 없으면 1차를 쓰고 2차 단독 평가는 집계에서 제외합니다."
     if joined_count:

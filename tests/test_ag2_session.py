@@ -32,6 +32,7 @@ class SessionTests(unittest.TestCase):
             source = Path(__file__).resolve().parents[1]
             for script in ("ag2_session.sh", "ag2_host.sh"):
                 shutil.copy(source / "scripts" / script, repo / "scripts" / script)
+            shutil.copytree(source / "scripts/ag2_workspace", repo / "scripts/ag2_workspace")
             shutil.copytree(source / "src/ag2_research", repo / "src/ag2_research")
             fake = Path(tmp) / "codex"
             fake.write_text("""#!/bin/bash

@@ -1,4 +1,4 @@
-"""Explicit policy updates. Only the v2 to v3 routing change may run online."""
+"""Explicit policy upgrades. Unchanged v2 and v3 projects can migrate live."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from contextlib import closing
 from importlib.resources import files
 from pathlib import Path
 
-from .policy import FABLE, SONNET, checked_root, digest, inside, profile
+from .policy import FABLE, SONNET, checked_root, encode, inside, profile
 from .queue import _meta, _path
 
 
@@ -37,14 +37,68 @@ def _snapshot(db_path: Path, checkpoint: Path) -> None:
             raise ValueError("queue backup failed integrity check")
 
 
-def _v2_profile() -> dict:
+def _v3_profile() -> dict:
     previous = profile()
+    previous["schema"] = 3
+    del previous["contribution_tracks"]
+    previous["priority_percent"] = {"discovery": 50, "atlas": 25, "explanation": 15, "model": 10}
+    return previous
+
+
+def _v2_profile() -> dict:
+    previous = _v3_profile()
     previous["schema"] = 2
     for entry in previous["roles"].values():
         if entry["primary"]["model"] == SONNET:
             entry["fallback"] = {"model": FABLE, "reasoning_effort": "medium"}
             del entry["second_fallback"]
     return previous
+
+
+def _unique_fields(pairs: list[tuple]) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate profile field")
+    return fields
+
+
+def _source_version(original: bytes, live: bool) -> int:
+    prior = json.loads(original, object_pairs_hook=_unique_fields)
+    version = prior.get("schema") if isinstance(prior, dict) else None
+    if type(version) is not int or version not in (1, 2, 3):
+        raise ValueError("unknown project policy")
+    # Canonical JSON distinguishes booleans, integers and floats even when
+    # Python considers them equal. The database also pins the original bytes.
+    policy = encode(prior)
+    if version == 3:
+        if policy != encode(_v3_profile()):
+            raise ValueError("expected the unchanged v3 profile")
+    elif live and (version != 2 or policy != encode(_v2_profile())):
+        raise ValueError("live migration requires the unchanged v2 or v3 profile")
+    return version
+
+
+def _checkpoint_profile(root: Path, archive: Path, old: str, prior_guide: bytes) -> bytes:
+    paths = []
+    for name in ("profile.json", "AGENTS.md", "jobs.sqlite3"):
+        path = inside(root, str((archive / name).relative_to(root)))
+        if not path.is_file() or path.stat().st_nlink != 1:
+            raise ValueError("incomplete or unsafe prior checkpoint")
+        paths.append(path)
+    cfg, guide, source = paths
+    original = cfg.read_bytes()
+    if guide.read_bytes() != prior_guide:
+        raise ValueError("unexpected prior checkpoint instructions")
+    # An interrupted live upgrade may have been followed by ticket changes.
+    # Check the snapshot's policy identity without copying it over the queue.
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        if (
+            db.execute("PRAGMA integrity_check").fetchone() != ("ok",)
+            or _meta(db, "revision") != old
+            or _meta(db, "profile") != hashlib.sha256(original).hexdigest()
+        ):
+            raise ValueError("invalid prior checkpoint")
+    return original
 
 
 def upgrade(root: Path, old: str, new: str, prior_guide: bytes, *, live: bool = False) -> dict:
@@ -57,6 +111,7 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes, *, live: bool = 
     guide = inside(root, "AGENTS.md")
     cfg = inside(root, "config/profile.json")
     data = (json.dumps(profile(), ensure_ascii=False, indent=2) + "\n").encode()
+    target_digest = hashlib.sha256(data).hexdigest()
     instructions = files("ag2_research").joinpath("session.md").read_bytes()
     for path in (cfg, guide, lock_path):
         if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
@@ -70,7 +125,7 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes, *, live: bool = 
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise ValueError("coordinator is still running") from None
-        # A live v2 host retains its coordinator lock. All ticket changes and
+        # A live host retains its coordinator lock. All ticket changes and
         # migrations serialize on the SQLite write transaction below.
         db.execute("BEGIN IMMEDIATE")
         current = _meta(db, "revision")
@@ -78,7 +133,7 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes, *, live: bool = 
             current == new
             and cfg.read_bytes() == data
             and guide.read_bytes() == instructions
-            and _meta(db, "profile") == digest(cfg)
+            and _meta(db, "profile") == target_digest
         ):
             return {"revision": new, "changed": False}
         if current != old:
@@ -91,27 +146,18 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes, *, live: bool = 
         archive = inside(root, f"checkpoints/policy-{old[:12]}-{new[:12]}")
         # Recover from a process exit between the file renames and SQLite commit.
         # Accept only our exact old/new bytes and the original database digest.
-        if archive.exists():
-            original = inside(root, str((archive / "profile.json").relative_to(root))).read_bytes()
-            if (
-                not (archive / "jobs.sqlite3").is_file()
-                or (archive / "AGENTS.md").read_bytes() != prior_guide
-            ):
-                raise ValueError("incomplete prior checkpoint")
-        else:
-            original = cfg.read_bytes()
-        prior = json.loads(original)
-        if live and prior != _v2_profile():
-            raise ValueError("live migration requires the unchanged v2 routing profile")
-        version = prior.get("schema")
+        recovering = archive.exists()
+        original = (
+            _checkpoint_profile(root, archive, old, prior_guide) if recovering else cfg.read_bytes()
+        )
+        version = _source_version(original, live)
         if (
             _meta(db, "profile") != hashlib.sha256(original).hexdigest()
-            or version not in (1, 2)
             or cfg.read_bytes() not in (original, data)
             or guide.read_bytes() not in (prior_guide, instructions)
         ):
             raise ValueError("unknown or locally modified project policy")
-        if not archive.exists():
+        if not recovering:
             if guide.read_bytes() != prior_guide:
                 raise ValueError("unexpected project instructions")
             with tempfile.TemporaryDirectory(dir=archive.parent) as tmp:
@@ -122,9 +168,7 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes, *, live: bool = 
                 stage.rename(archive)
         last_attempt = db.execute("SELECT COALESCE(MAX(rowid),0) FROM attempts").fetchone()[0]
         try:
-            _replace(guide, instructions)
-            _replace(cfg, data)
-            db.execute("UPDATE meta SET value=? WHERE key='profile'", (digest(cfg),))
+            db.execute("UPDATE meta SET value=? WHERE key='profile'", (target_digest,))
             db.execute("UPDATE meta SET value=? WHERE key='revision'", (new,))
             db.executemany(
                 "INSERT INTO meta VALUES(?, ?)",
@@ -133,11 +177,24 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes, *, live: bool = 
                     (f"v{version}_last_attempt_rowid", str(last_attempt)),
                 ),
             )
+            _replace(guide, instructions)
+            _replace(cfg, data)
+            if cfg.read_bytes() != data or guide.read_bytes() != instructions:
+                raise ValueError("policy changed during upgrade")
             db.commit()
         except BaseException:
+            # An interrupt can arrive as commit returns. If SQLite has ended
+            # the transaction, check which revision won under a fresh lock.
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
+                if _meta(db, "revision") != old:
+                    raise
+            # Keep queue writers excluded until the files match the old metadata.
+            if cfg.read_bytes() != original:
+                _replace(cfg, original)
+            if guide.read_bytes() != prior_guide:
+                _replace(guide, prior_guide)
             db.rollback()
-            _replace(cfg, original)
-            _replace(guide, prior_guide)
             raise
     return {
         "changed": True,

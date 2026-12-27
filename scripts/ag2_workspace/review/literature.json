@@ -1,0 +1,6 @@
+{
+  "survey": {"model": "anthropic/claude-sonnet-5-6", "reasoning_effort": "xhigh"},
+  "survey_fallback": {"model": "gpt-6.3-astra", "reasoning_effort": "medium"},
+  "reading": {"model": "anthropic/claude-opus-5-6", "reasoning_effort": "xhigh"},
+  "reading_fallback": {"model": "gpt-6.3-astra", "reasoning_effort": "high"}
+}

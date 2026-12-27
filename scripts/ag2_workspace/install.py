@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Install the persistent main and shared exchange. Never launch a model or a timer."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,8 @@ HERE = Path(__file__).resolve().parent
 WORK = Path.home() / "95_genome_research"
 SECTION = "## AG2 persistent research (ag_toy)"
 NEXT = "## Explaining work to the user"
+OLD_SECTION = "c01ba6d8f0f2c12b819727de459ce24e42cddab70f68cb601966ee5a12555476"
+READ_SECTION = "## 독자별 실제 열람 범위"
 REV = ("receipts.py", "test_receipts.py", "literature.json", "reviewers.json", "user_orders.py")
 
 
@@ -29,7 +32,9 @@ def install(check=False):
     os.umask(0o077)
     review = WORK / ".codex/review"
     dist = WORK / "research/ag2_output_discover_dist/checkpoints"
-    for path in (review, WORK / "tools", dist / "ag2-exchange"):
+    units = Path.home() / ".config/systemd/user"
+    for path in (review, WORK / "tools", dist / "ag2-exchange", units,
+                 WORK / ".codex/ag2-ledger/ag_toy", dist / "ag2-ledger"):
         if path.resolve() != path:
             raise ValueError("linked install directory")
         if check:
@@ -49,10 +54,17 @@ def install(check=False):
     else:
         existing = guide.read_text()
         if section not in existing:
-            if check or SECTION in existing:
-                raise ValueError("review the existing AG2 section before updating")
-            # Keep host-specific account limits, VM paths and other projects' instructions.
-            if NEXT in existing:
+            if check:
+                raise ValueError("stale or missing AG2 section")
+            # Upgrade only the exact original release. Never replace unrelated host policy.
+            if SECTION in existing:
+                before, _, tail = existing.partition(SECTION)
+                old, marker, after = tail.partition(NEXT)
+                if (existing.count(SECTION) != 1 or
+                        hashlib.sha256((SECTION + old).encode()).hexdigest() != OLD_SECTION):
+                    raise ValueError("review the existing AG2 section before updating")
+                existing = before + section + marker + after
+            elif NEXT in existing:
                 existing = existing.replace(NEXT, section + NEXT, 1)
             else:
                 existing = existing.rstrip() + "\n\n" + section
@@ -62,16 +74,32 @@ def install(check=False):
     files += [(src, WORK / "tools" / src.name) for src in sorted((HERE / "tools").iterdir())
               if src.suffix in {".py", ".md"}]
     files += [(HERE / "attach_reporter.py", dist / "attach_reporter.py")]
-    files += [(HERE / "audit_policy.py", dist / "audit-policy-v5.py")]
+    files += [(HERE / "audit_policy.py", dist / "audit-policy-v6.py")]
+    files += [(src, units / src.name) for src in sorted((HERE / "systemd").glob("ag2-ledger@.*"))]
     for src, dst in files:
         if dst.is_symlink():
             raise ValueError(f"linked target {dst.name}")
+        content = src.read_bytes()
+        if dst.parent == units and b"@PYTHON@" in content:
+            if any(c in sys.executable for c in '"%$\\\n\r'):
+                raise ValueError("unsupported Python executable for systemd")
+            content = content.replace(b"@PYTHON@", sys.executable.encode())
+        # Host documentation can describe a different cache. Append just the new section.
+        if dst == WORK / "tools/README.md" and dst.exists():
+            before, marker, tail = dst.read_text().partition(READ_SECTION)
+            extra = content.decode().split(READ_SECTION, 1)[1]
+            if marker and extra != tail:
+                raise ValueError("review the existing reader section before updating")
+            content = (before.rstrip() + "\n\n" + READ_SECTION + extra).encode()
+            if dst.read_bytes() != content and not check:
+                write(dst, content)
         if not dst.exists():
             if check:
                 raise ValueError(f"missing {dst.name}")
-            write(dst, src.read_bytes())
-        elif dst.read_bytes() != src.read_bytes():
-            if dst.parent == WORK / "tools":
+            write(dst, content)
+        elif dst.read_bytes() != content:
+            if (dst.parent == WORK / "tools" and dst.name not in
+                    {"README.md", "read_ranges.py", "reading_log.py", "reading_source.py", "test_read_ranges.py"}):
                 print("Preserved existing project utility", dst.name)
             elif dst.name not in {"literature.json", "reviewers.json"} or not (review / "user-model-orders.json").exists():
                 raise ValueError(f"review local changes in {dst.name}")

@@ -1,0 +1,156 @@
+{
+  "id": "user-20261228-0109",
+  "effective_kst": "2026-12-28T01:09:00+09:00",
+  "routes": {
+    "survey": [
+      [
+        "anthropic/claude-sonnet-5-6",
+        "xhigh"
+      ],
+      [
+        "anthropic/claude-sonnet-5-5",
+        "xhigh"
+      ],
+      [
+        "gpt-6.3-astra",
+        "medium"
+      ]
+    ],
+    "inventory": [
+      [
+        "anthropic/claude-sonnet-5-6",
+        "xhigh"
+      ],
+      [
+        "anthropic/claude-sonnet-5-5",
+        "xhigh"
+      ],
+      [
+        "gpt-6.3-astra",
+        "medium"
+      ]
+    ],
+    "direction": [
+      [
+        "gpt-6.3-astra",
+        "xhigh"
+      ]
+    ],
+    "reading": [
+      [
+        "anthropic/claude-opus-5-6",
+        "xhigh"
+      ],
+      [
+        "gpt-6.3-astra",
+        "high"
+      ]
+    ],
+    "analysis": [
+      [
+        "anthropic/claude-opus-5-6",
+        "xhigh"
+      ],
+      [
+        "gpt-6.3-astra",
+        "high"
+      ]
+    ],
+    "methods": [
+      [
+        "gpt-6.3-astra",
+        "xhigh"
+      ]
+    ],
+    "verification": [
+      [
+        "anthropic/claude-opus-5-6",
+        "xhigh"
+      ],
+      [
+        "gpt-6.3-astra",
+        "high"
+      ]
+    ],
+    "hypothesis": [
+      [
+        "gpt-6.3-astra",
+        "xhigh"
+      ]
+    ],
+    "synthesis": [
+      [
+        "gpt-6.3-astra",
+        "xhigh"
+      ]
+    ],
+    "challenge": [
+      [
+        "gpt-6.3-astra",
+        "xhigh"
+      ]
+    ],
+    "parallel-opus": [
+      [
+        "anthropic/claude-opus-5-6",
+        "xhigh"
+      ]
+    ],
+    "modeling": [
+      [
+        "gpt-6.3-astra",
+        "xhigh"
+      ]
+    ],
+    "data_discovery": [
+      [
+        "anthropic/claude-sonnet-5-6",
+        "xhigh"
+      ],
+      [
+        "anthropic/claude-sonnet-5-5",
+        "xhigh"
+      ],
+      [
+        "gpt-6.3-astra",
+        "medium"
+      ]
+    ],
+    "data_integration": [
+      [
+        "anthropic/claude-opus-5-6",
+        "xhigh"
+      ],
+      [
+        "gpt-6.3-astra",
+        "high"
+      ]
+    ],
+    "empirical_analysis": [
+      [
+        "anthropic/claude-opus-5-6",
+        "xhigh"
+      ],
+      [
+        "gpt-6.3-astra",
+        "high"
+      ]
+    ],
+    "benchmark": [
+      [
+        "anthropic/claude-opus-5-6",
+        "xhigh"
+      ],
+      [
+        "gpt-6.3-astra",
+        "high"
+      ]
+    ],
+    "parallel-fable": [
+      [
+        "anthropic/claude-fable-5-2",
+        "high"
+      ]
+    ]
+  }
+}

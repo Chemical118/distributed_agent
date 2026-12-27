@@ -12,6 +12,11 @@ from ag2_research.policy import ASTRA, FABLE, OPUS, PROJECT, ROLES, SONNET, SONN
 from ag2_research.queue import Queue, initialize
 
 
+ORDER_DIR = Path(__file__).resolve().parents[1] / "scripts/ag2_workspace/model-orders"
+V5 = json.loads((ORDER_DIR / "user-20261226-1727.json").read_text())
+V6 = json.loads((ORDER_DIR / "user-20261228-0109.json").read_text())
+
+
 def order(minute, routes):
     return {
         "id": f"user-20261226-17{minute:02}",
@@ -252,3 +257,107 @@ class OrderTests(unittest.TestCase):
         self.queue.record_order(order(28, {"reading": [[SONNET, "xhigh"], [ASTRA, "high"]]}))
         self.assertEqual(self.queue.claim(), [])
         self.assertEqual(self.queue.status()["counts"], {"blocked": 1})
+
+    def test_v6_order_complete_standalone_and_after_v5(self):
+        self.assertEqual(V6["id"], "user-20261228-0109")
+        self.assertEqual(V6["effective_kst"], "2026-12-28T01:09:00+09:00")
+        expected = dict(V5["routes"])
+        expected.update(
+            direction=[[ASTRA, "xhigh"]],
+            methods=[[ASTRA, "xhigh"]],
+            data_discovery=[[SONNET, "xhigh"], [SONNET_55, "xhigh"], [ASTRA, "medium"]],
+            data_integration=[[OPUS, "xhigh"], [ASTRA, "high"]],
+            empirical_analysis=[[OPUS, "xhigh"], [ASTRA, "high"]],
+            benchmark=[[OPUS, "xhigh"], [ASTRA, "high"]],
+            modeling=[[ASTRA, "xhigh"]],
+        )
+        expected["parallel-fable"] = [[FABLE, "high"]]
+        self.assertEqual(V6["routes"], expected)
+        self.assertEqual(set(expected), set(ROLES) | {"parallel-opus", "parallel-fable"})
+        for install_prior in (False, True):
+            with self.subTest(v5=install_prior), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "research" / PROJECT
+                initialize(root, "1" * 40)
+                queue = Queue(root)
+                if install_prior:
+                    queue.record_order(V5)
+                self.assertTrue(queue.record_order(V6)["changed"])
+                self.assertFalse(Queue(root).record_order(V6)["changed"])
+                if install_prior:
+                    self.assertFalse(queue.record_order(V5)["changed"])
+                effective = queue.orders()
+                self.assertEqual(effective["history"], [V5, V6] if install_prior else [V6])
+                self.assertEqual(effective["effective_routes"], expected)
+                pair = [[ASTRA, "xhigh"], [OPUS, "xhigh"]]
+                triple = [*pair, [FABLE, "high"]]
+                self.assertEqual(effective["effective_groups"], {
+                    "direction": pair, "methods": pair, "hypothesis": triple,
+                    "synthesis": triple, "challenge": triple,
+                })
+
+    def test_v5_only_replay_keeps_manual_pairs_and_original_pending_routes(self):
+        self.queue.record_order(V5)
+        self.assertNotIn("effective_groups", self.queue.orders())
+        self.queue.add([
+            job("base", "hypothesis"), job("parallel-opus-base", "hypothesis"),
+            job("live", "methods"), job("pending", "direction"),
+            job("parallel-opus-legacy", "direction"), job("new", "direction"),
+        ])
+        with self.assertRaisesRegex(ValueError, "order"):
+            self.queue.claim_group("base")
+        base = self.claim("base", 1, ASTRA)
+        companion = self.claim("parallel-opus-base", 1, OPUS)
+        active = self.claim("live", 1, OPUS)
+        self.fail(self.claim("pending", 1, SONNET), "queued")
+        prefixed = self.claim("parallel-opus-legacy", 1, SONNET)
+        before = self.queue.status()
+        self.queue.record_order(V6)
+        self.assertEqual(Queue(self.root).status(), before)
+        for issued in (base, companion):
+            self.fail(issued, "failed")
+        self.fail(active, "queued")
+        self.fail(prefixed, "queued")
+        self.fail(self.claim("live", 2, ASTRA, "high"), "failed")
+        self.assertEqual(self.queue.claim_group("pending"), [])
+        for name in ("pending", "parallel-opus-legacy"):
+            self.fail(self.claim(name, 2, SONNET_55), "queued")
+            self.fail(self.claim(name, 3, ASTRA, "medium"), "failed")
+        self.assertEqual(self.queue.claim(16), [])
+        self.assertEqual(len(self.queue.claim_group("new")), 2)
+
+    def test_unpatched_group_role_started_before_v6_stays_on_its_legacy_route(self):
+        self.queue.add([job("pre", "synthesis"), job("next", "synthesis")])
+        first = self.claim("pre", 1, FABLE)
+        self.queue.record_order(V6)
+        self.fail(first, "queued")
+        self.fail(self.claim("pre", 2, ASTRA), "failed")
+        self.assertEqual(self.queue.claim_group("pre"), [])
+        self.assertEqual(len(self.queue.claim_group("next")), 3)
+
+    def test_no_missing_duplicate_or_fallback_parallel_assignments(self):
+        for missing in ("parallel-opus", "parallel-fable", "methods", "synthesis"):
+            short = {k: v for k, v in V6["routes"].items() if k != missing}
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "parallel"):
+                self.queue.record_order(dict(V6, routes=short))
+        self.queue.record_order(V6)
+        before = self.queue.orders()
+        for role in ("parallel-opus", "parallel-fable", "hypothesis", "methods", "direction"):
+            for steps in ([*V6["routes"][role], [SONNET, "xhigh"]],
+                          [[ASTRA if role.startswith("parallel-") else OPUS, "xhigh"]]):
+                with self.subTest(role=role, steps=steps), self.assertRaisesRegex(ValueError, "parallel"):
+                    self.queue.record_order(dict(id="change", effective_kst="2026-12-28T02:00:00+09:00",
+                                                 routes={role: steps}))
+        self.assertEqual(self.queue.orders(), before)
+
+    def test_v6_single_routes_end_after_declared_attempts(self):
+        self.queue.record_order(V6)
+        groups = self.queue.orders()["effective_groups"]
+        for role, steps in V6["routes"].items():
+            if role in groups or role.startswith("parallel-"):
+                continue
+            with self.subTest(role=role):
+                self.queue.add([job(role, role)])
+                for number, (model, effort) in enumerate(steps, 1):
+                    expected = "queued" if number < len(steps) else "failed"
+                    self.fail(self.claim(role, number, model, effort), expected, cause="refused")
+                self.assertEqual(self.queue.claim(job_id=role), [])

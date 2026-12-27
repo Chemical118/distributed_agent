@@ -1,9 +1,9 @@
 """An offline campaign with mock native-agent messages and synthetic sources."""
 
+import hashlib
 import json
 import tempfile
 import unittest
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from importlib.util import find_spec
 from io import StringIO
@@ -21,30 +21,41 @@ from ag2_research.policy import (
     PROJECT,
     ROLES,
     SONNET,
+    SONNET_55,
     profile,
     route,
+    v5_profile,
 )
 from ag2_research.queue import Queue, initialize
 from ag2_research.start import initial_tasks
 
-TARGETS = {"survey": 5, "analysis": 5, "discovery": 3, "review": 3}
-# Role to (pool, first model). Written out so a policy edit cannot change both sides.
-ROLE_TABLE = {
-    "survey": ("survey", SONNET),
-    "inventory": ("survey", SONNET),
-    "reading": ("analysis", OPUS),
-    "analysis": ("analysis", OPUS),
-    "methods": ("analysis", OPUS),
-    "hypothesis": ("discovery", FABLE),
-    "synthesis": ("discovery", FABLE),
-    "challenge": ("review", FABLE),
-    "verification": ("review", OPUS),
-    "direction": ("review", SONNET),
+# Expected routes in the absence of model orders, including unpatched legacy work.
+LEGACY = {
+    "survey": SONNET,
+    "inventory": SONNET,
+    "reading": OPUS,
+    "analysis": OPUS,
+    "methods": OPUS,
+    "hypothesis": FABLE,
+    "synthesis": FABLE,
+    "challenge": FABLE,
+    "verification": OPUS,
+    "direction": SONNET,
 }
 FALLBACKS = {
     FABLE: (ASTRA, "xhigh"),
     OPUS: (FABLE, "high"),
-    SONNET: ("anthropic/claude-sonnet-5-5", "xhigh"),
+    SONNET: (SONNET_55, "xhigh"),
+}
+BASE_ROUTES = {
+    role: [(model, "xhigh"), FALLBACKS[model]] + ([(FABLE, "medium")] if model == SONNET else [])
+    for role, model in LEGACY.items()
+} | {
+    "data_discovery": [(SONNET, "xhigh"), (SONNET_55, "xhigh"), (ASTRA, "medium")],
+    "data_integration": [(OPUS, "xhigh"), (ASTRA, "high")],
+    "empirical_analysis": [(OPUS, "xhigh"), (ASTRA, "high")],
+    "benchmark": [(OPUS, "xhigh"), (ASTRA, "high")],
+    "modeling": [(ASTRA, "xhigh")],
 }
 
 
@@ -63,16 +74,11 @@ def batch(role, count, **extra):
 
 
 def mixed_surplus():
-    """Every pool has more ready work than its target, with the survey pool queued first."""
-    return [job for role in ROLE_TABLE for job in batch(role, 6)]
+    return [job for role in BASE_ROUTES for job in batch(role, 6)]
 
 
 def ids(claims):
     return [claim["id"] for claim in claims]
-
-
-def pool_counts(claims):
-    return Counter(ROLE_TABLE[name.split("-")[0]][0] for name in ids(claims))
 
 
 class QueueTests(unittest.TestCase):
@@ -158,33 +164,38 @@ class QueueTests(unittest.TestCase):
             Queue(self.root)
         self.assertEqual(target.read_text(), "original")
 
+    def test_v5_profile_exact_serialization_for_migration(self):
+        serialized = json.dumps(v5_profile(), ensure_ascii=False, indent=2) + "\n"
+        self.assertEqual(
+            hashlib.sha256(serialized.encode()).hexdigest(),
+            "371620feb2c1020580cc84b8e7417b66dc38dfe5adc9831b6247f05362a71fe0",
+        )
+
     def test_route_and_profile_for_every_role(self):
-        self.assertEqual(set(ROLES), set(ROLE_TABLE))
+        self.assertEqual(set(ROLES), set(BASE_ROUTES))
         config = profile()
+        self.assertEqual(config["schema"], 6)
         self.assertEqual(config["parallel_limit"], 16)
-        self.assertEqual(config["pools"], TARGETS)
-        for role, (pool, primary) in ROLE_TABLE.items():
+        self.assertNotIn("pool", json.dumps(config))
+        self.assertNotIn("minimum", json.dumps(config))
+        self.assertNotIn("borrow_unused_slots", config)
+        self.assertEqual(config.keys(), v5_profile().keys() - {"pools", "borrow_unused_slots"})
+        for role, steps in BASE_ROUTES.items():
             with self.subTest(role=role):
-                model, effort = FALLBACKS[primary]
-                first = {"model": primary, "reasoning_effort": "xhigh"}
-                second = {"model": model, "reasoning_effort": effort}
-                self.assertEqual(route(role, 1), first)
-                self.assertEqual(route(role, 2), second)
-                expected = {"pool": pool, "primary": first, "fallback": second}
-                if primary == SONNET:
-                    expected["second_fallback"] = {"model": FABLE, "reasoning_effort": "medium"}
-                    self.assertEqual(route(role, 3), expected["second_fallback"])
-                for invalid in (0, 4 if primary == SONNET else 3):
+                names = ("primary", "fallback", "second_fallback")
+                expected = {}
+                for i, (model, effort) in enumerate(steps, 1):
+                    target = {"model": model, "reasoning_effort": effort}
+                    self.assertEqual(route(role, i), target)
+                    expected[names[i - 1]] = target
+                self.assertEqual(config["roles"][role], expected)
+                for invalid in (0, len(steps) + 1):
                     with self.assertRaises(ValueError):
                         route(role, invalid)
-                self.assertEqual(config["roles"][role], expected)
 
     def test_competing_claims_never_exceed_limit(self):
         surveys = batch("survey", 24)
-        for name, jobs, expected in (
-            ("mixed", mixed_surplus(), TARGETS),
-            ("borrowed", surveys, {"survey": 16}),
-        ):
+        for name, jobs in (("mixed", mixed_surplus()), ("survey", surveys)):
             for workers, count in ((24, 1), (8, 3), (4, 16)):
                 with self.subTest(jobs=name, workers=workers, count=count):
                     queue = self.new_queue()
@@ -200,7 +211,7 @@ class QueueTests(unittest.TestCase):
                         claims = [c for part in pool.map(compete, range(workers)) for c in part]
                     self.assertEqual(len(claims), 16)
                     self.assertEqual(len(set(ids(claims))), 16)
-                    self.assertEqual(pool_counts(claims), expected)
+                    self.assertCountEqual(ids(claims), ids(jobs[:16]))
                     status = queue.status()
                     self.assertEqual(status["counts"], {"active": 16, "queued": len(jobs) - 16})
                     self.assertEqual(
@@ -208,58 +219,44 @@ class QueueTests(unittest.TestCase):
                     )
                     self.assertEqual(queue.claim(16), [])
 
-    def test_first_sixteen_meet_targets_on_mixed_surplus(self):
+    def test_first_sixteen_follow_arrival_order_for_any_batch_size(self):
         jobs = mixed_surplus()
-        for name, ordered in (("survey first", jobs), ("review first", jobs[::-1])):
+        for ordered in (jobs, jobs[::-1]):
             for count in (16, 5, 1):
-                with self.subTest(order=name, count=count):
+                with self.subTest(first=ordered[0]["id"], count=count):
                     queue = self.new_queue()
                     queue.add(ordered)
                     claims = []
                     while found := queue.claim(count):
                         claims.extend(found)
-                    self.assertEqual(len(claims), 16)
-                    self.assertEqual(pool_counts(claims), TARGETS)
+                    self.assertEqual(ids(claims), ids(ordered[:16]))
 
-    def test_unused_targets_are_borrowable(self):
-        for role in ("survey", "reading", "hypothesis", "verification"):
+    def test_any_one_role_can_use_all_slots(self):
+        for role in ("survey", "reading", "hypothesis", "verification", "modeling"):
             with self.subTest(only=role):
                 queue = self.new_queue()
                 queue.add(batch(role, 17))
                 self.assertEqual(len(queue.claim(16)), 16)
                 self.assertEqual(queue.claim(), [])
-        self.queue.add(
-            batch("survey", 20)
-            + batch("reading", 20)
-            + batch("hypothesis", 1)
-            + batch("verification", 1)
-        )
-        claims = self.queue.claim(16)
-        counts = pool_counts(claims)
-        self.assertEqual(len(claims), 16)
-        self.assertEqual((counts["discovery"], counts["review"]), (1, 1))
-        self.assertGreaterEqual(counts["survey"], TARGETS["survey"])
-        self.assertGreaterEqual(counts["analysis"], TARGETS["analysis"])
 
-    def test_released_capacity_goes_to_pools_below_target(self):
-        self.queue.add(batch("survey", 20))
-        borrowed = self.queue.claim(16)
-        self.assertEqual(len(borrowed), 16)
+    def test_released_capacity_goes_to_earliest_ready_job(self):
+        self.queue.add(batch("survey", 18))
+        running = self.queue.claim(16)
         self.queue.add(batch("verification", 2))
         self.assertEqual(self.queue.claim(16), [])
-        self.finish(borrowed[0])
-        self.assertEqual(ids(self.queue.claim(16)), ["verification-00"])
-        self.queue.fail(borrowed[1]["ticket"], "blocked", "access condition")
-        self.assertEqual(ids(self.queue.claim(16)), ["verification-01"])
-        for claim in borrowed[2:5]:
+        self.finish(running[0])
+        self.assertEqual(ids(self.queue.claim(16)), ["survey-16"])
+        self.queue.fail(running[1]["ticket"], "blocked", "access condition")
+        self.assertEqual(ids(self.queue.claim(16)), ["survey-17"])
+        for claim in running[2:5]:
             self.finish(claim)
-        self.assertEqual(pool_counts(self.queue.claim(16)), {"survey": 3})
+        self.assertEqual(ids(self.queue.claim(16)), ["verification-00", "verification-01"])
         self.assertEqual(self.queue.claim(16), [])
-        self.assertEqual(self.queue.status()["counts"]["active"], 16)
+        self.assertEqual(self.queue.status()["counts"]["active"], 15)
 
     def test_fallback_reuses_released_slot_before_older_work(self):
         self.queue.add(mixed_surplus())
-        # The last review job starts first, so earlier review jobs are waiting when it fails.
+        # A named job starts ahead of the waiting work. Its retry keeps priority.
         (failed,) = self.queue.claim(1, job_id="direction-05")
         self.assertEqual(len(self.queue.claim(16)), 15)
         self.queue.fail(failed["ticket"], "timeout", "mock")
@@ -268,14 +265,14 @@ class QueueTests(unittest.TestCase):
         self.check_receipt(retry, 2, *FALLBACKS[SONNET])
         self.assertEqual(self.queue.claim(16), [])
 
-    def test_borrowing_preserves_dependencies(self):
+    def test_arrival_order_skips_unready_dependencies(self):
         self.queue.add(
             batch("reading", 1)
-            + batch("survey", 20)
             + batch("verification", 2, after=["reading-00"])
+            + batch("survey", 20)
         )
         claims = self.queue.claim(16)
-        self.assertEqual(pool_counts(claims), {"analysis": 1, "survey": 15})
+        self.assertEqual(ids(claims), ["reading-00", *ids(batch("survey", 15))])
         parent = next(c for c in claims if c["id"] == "reading-00")
         self.finish(parent, disposition="negative")
         (child,) = self.queue.claim(16)
@@ -291,7 +288,6 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.queue.claim(16, job_id="verification-00"), [])
         (parent,) = self.queue.claim(16, job_id="survey-16")
         self.assertEqual(parent["id"], "survey-16")
-        # A named job may pass its pool target while another pool still has ready work.
         for i in range(6):
             name = f"survey-{i:02}"
             self.assertEqual(ids(self.queue.claim(1, job_id=name)), [name])
@@ -326,28 +322,31 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.queue.lookup("MOCK")[0]["id"], "a")
 
     def test_fallback_receipts_for_every_role(self):
-        for role, (_, primary) in ROLE_TABLE.items():
+        for role, steps in BASE_ROUTES.items():
             with self.subTest(role=role):
                 self.queue.add([spec(role, role)])
-                (first,) = self.queue.claim()
-                self.check_receipt(first, 1, primary, "xhigh")
-                self.queue.bind(first["ticket"], "first-" + role)
-                self.queue.fail(first["ticket"], "refused", "mock")
-                (second,) = self.queue.claim()
-                self.assertEqual(second["id"], role)
-                self.assertNotEqual(first["ticket"], second["ticket"])
-                self.assertNotEqual(first["directory"], second["directory"])
-                self.check_receipt(second, 2, *FALLBACKS[primary])
-                with self.assertRaises(ValueError):
-                    self.queue.fail(first["ticket"], "failed", "stale receipt")
-                self.assertEqual(self.finish(second)["state"], "done")
+                tickets = set()
+                for i, (model, effort) in enumerate(steps, 1):
+                    (claim,) = self.queue.claim()
+                    self.assertEqual(claim["id"], role)
+                    self.check_receipt(claim, i, model, effort)
+                    self.assertNotIn(claim["ticket"], tickets)
+                    tickets.add(claim["ticket"])
+                    if i == len(steps):
+                        self.assertEqual(self.finish(claim)["state"], "done")
+                    else:
+                        self.queue.bind(claim["ticket"], f"try-{i}-{role}")
+                        failure = self.queue.fail(claim["ticket"], "refused", "mock")
+                        self.assertEqual(failure["state"], "queued")
+                    with self.assertRaises(ValueError):
+                        self.queue.fail(claim["ticket"], "failed", "stale receipt")
                 self.assertEqual(self.queue.claim(), [])
         status = self.queue.status()
-        self.assertEqual(status["counts"], {"done": len(ROLE_TABLE)})
-        self.assertEqual({j["attempts"] for j in status["jobs"]}, {2})
+        self.assertEqual(status["counts"], {"done": len(BASE_ROUTES)})
         self.assertEqual(
-            {a["task"]: (a["number"], a["agent"], a["model"]) for a in status["failures"]},
-            {role: (1, "first-" + role, model) for role, (_, model) in ROLE_TABLE.items()},
+            [(a["task"], a["number"], a["agent"], a["model"]) for a in status["failures"]],
+            [(role, i, f"try-{i}-{role}", step[0])
+             for role, steps in BASE_ROUTES.items() for i, step in enumerate(steps[:-1], 1)],
         )
 
     def test_no_start_after_terminal_fallback(self):
@@ -360,7 +359,7 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(len(claims), 5 if number == 3 else 15)
             for claim in claims:
                 role, cause = claim["id"].split("-")
-                primary = ROLE_TABLE[role][1]
+                primary = LEGACY[role]
                 expected = (primary, "xhigh") if number == 1 else FALLBACKS[primary]
                 if number == 3:
                     self.assertEqual(primary, SONNET)
@@ -375,7 +374,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(status["counts"], {"failed": 15})
         for job in status["jobs"]:
             with self.subTest(job=job["id"]):
-                primary = ROLE_TABLE[job["role"]][1]
+                primary = LEGACY[job["role"]]
                 self.assertEqual(self.queue.claim(1, job_id=job["id"]), [])
                 self.assertEqual(
                     [a["model"] for a in status["failures"] if a["task"] == job["id"]],
@@ -588,3 +587,69 @@ class QueueTests(unittest.TestCase):
             else:
                 self.assertEqual(pending.result()["held"], ["a", "b"])
                 self.assertEqual(self.queue.status()["counts"], {"held": 2})
+
+    def test_optional_context_validated_and_preserved_on_retry(self):
+        context = dict(
+            data_sources=["synthetic table", "simulated annotation"],
+            data_type="synthetic",
+            research_question="Is the difference reproducible?",
+            ag2_connection="Compare CAGE with a fixture baseline.",
+            expected_contribution="Measure uncertainty.",
+            decision_impact="Choose the next fixture.",
+        )
+        job = spec("calc", "analysis", **context)
+        self.queue.add([job, spec("measure", "empirical_analysis")])
+        self.assertEqual(self.queue.add([job])["added"], [])
+        with self.assertRaisesRegex(ValueError, "reused"):
+            self.queue.add([dict(job, data_type="mixed")])
+        stored = json.loads(self.queue.records()[0]["spec"])
+        self.assertEqual({k: stored[k] for k in context}, context)
+        calc, measure = self.queue.claim(2)
+        self.queue.fail(calc["ticket"], "timeout", "fixture")
+        (retry,) = self.queue.claim()
+        for item in (calc, retry):
+            prompt = item["spawn"]["message"]
+            self.assertIn("D9 computation", prompt)
+            self.assertIn(json.dumps(context, sort_keys=True), prompt)
+        self.assertIn("D11 empirical analysis", measure["spawn"]["message"])
+        self.assertIn("actual observed data", measure["spawn"]["message"])
+        self.assertNotIn("data_sources", measure["spawn"]["message"])
+
+    def test_metadata_types_and_invalid_values(self):
+        types = ("observational", "prediction", "synthetic", "literature", "mixed", "unknown")
+        self.queue.add([spec(kind, data_type=kind) for kind in types])
+        for kind in types:
+            (item,) = self.queue.claim(job_id=kind)
+            self.assertIn(f'"data_type": "{kind}"', item["spawn"]["message"])
+        invalid = {
+            "data_sources": ("file", 1, None, [None], [" "], ["a", " a "]),
+            "data_type": ("model", "", None, 1, ["prediction"]),
+        }
+        for field in ("research_question", "ag2_connection", "expected_contribution", "decision_impact"):
+            invalid[field] = (" ", None, 1, ["text"])
+        for field, values in invalid.items():
+            for value in values:
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, field):
+                    self.queue.add([spec("bad", **{field: value})])
+        self.assertEqual(self.queue.status()["counts"], {"active": len(types)})
+
+    def test_access_and_safety_blocks_are_terminal(self):
+        cases = [
+            ("blocked", "offline"),
+            ("safety", "restriction"),
+            ("access", "restriction"),
+            ("failed", "Access denied"),
+            ("refused", "provider safety restriction"),
+            ("invalid", "Permission denied"),
+        ]
+        self.queue.add(batch("data_discovery", len(cases)))
+        for item, (cause, detail) in zip(self.queue.claim(16), cases, strict=True):
+            self.assertEqual(self.queue.fail(item["ticket"], cause, detail)["state"], "blocked")
+        self.assertEqual(Queue(self.root).claim(16), [])
+        self.assertEqual({f["outcome"] for f in self.queue.status()["failures"]}, {"blocked"})
+
+    def test_migrated_v5_seed_ids_preserved(self):
+        self.queue.add([spec("cross-context", "hypothesis")])
+        with self.queue._transaction(write=True) as db:
+            db.execute("INSERT INTO meta VALUES('v5_revision','previous')")
+        self.assertEqual(self.queue.historic_seed_ids(), {"cross-context"})

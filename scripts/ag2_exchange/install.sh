@@ -28,7 +28,7 @@ sync_review_file() {
 }
 
 for file in exchange.py submission.py reporting.py review_cli.py panel.py \
-            README.md OPERATIONS.md DIRECTION.md tests/test_{exchange,panel,reporting,retry}.py; do
+            README.md OPERATIONS.md DIRECTION.md DATA_ACCESS.md tests/test_{exchange,panel,reporting,retry}.py; do
     sync_review_file "$file" "$state/$file"
 done
 for file in systemd/ag2-{daily-review,exchange}.{service,timer}; do

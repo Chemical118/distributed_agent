@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh %i statistics and archive closed 12-hour windows
+
+[Timer]
+OnCalendar=*-*-* *:51:00 Asia/Seoul
+AccuracySec=10s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

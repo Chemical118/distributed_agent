@@ -21,7 +21,7 @@ class AuditTests(unittest.TestCase):
         self.root = Path(tmp.name).resolve() / "research" / PROJECT
         initialize(self.root, "a" * 40)
         self.q = Queue(self.root)
-        (self.root / "checkpoints/audit-policy-v5.py").write_bytes(src.read_bytes())
+        (self.root / "checkpoints/audit-policy-v6.py").write_bytes(src.read_bytes())
         audit.init_policy(self.root)
         self.rel = "findings/input.md"
         self.live = self.root / self.rel

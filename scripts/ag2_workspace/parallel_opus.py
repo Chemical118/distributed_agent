@@ -1,23 +1,14 @@
-"""Prepare an identical independent Opus assignment. The CLI handles all writes to the queue."""
-from pathlib import Path
-import hashlib
+"""Legacy manual v5 pairs only. New orders use the atomic claim-group CLI."""
+
 import json
 import sqlite3
 import sys
+from pathlib import Path
 
-from ag2_research.policy import checked_root, digest, identity, inside
+from ag2_research import orders
+from ag2_research.policy import checked_root, digest, inside
 
-PREFIX = "parallel-opus-"
-ROLES = {"hypothesis", "synthesis", "challenge"}
-
-
-def peer_id(source):
-    identity(source)
-    if source.startswith(PREFIX):
-        raise ValueError("parallel assignment cannot create a second pair")
-    if len(PREFIX + source) > 96:
-        return PREFIX + hashlib.sha256(source.encode("ascii")).hexdigest()
-    return PREFIX + source
+peer_id = orders.peer_id
 
 
 def save_same(path, obj):
@@ -32,11 +23,13 @@ def save_same(path, obj):
 
 def prepare(root, db, source, extra):
     peer = peer_id(source)
+    if orders.group_routes(orders.overrides(orders.load(db))):
+        raise ValueError(f"use claim-group --id {source} for the entire group")
     row = db.execute("SELECT spec, state, attempts FROM tasks WHERE id=?", (source,)).fetchone()
     if not row or row[1:] != ("queued", 0):
         return {"ready": False}
     spec = json.loads(row[0])
-    if spec["id"] != source or spec["role"] not in ROLES:
+    if spec["id"] != source or spec["role"] not in orders.TRIOS:
         raise ValueError("unsupported parallel role")
     if not isinstance(extra, str) or len(extra) < 300:
         raise ValueError("missing instructions")
@@ -64,4 +57,7 @@ if __name__ == "__main__":
     root = checked_root(Path.cwd())
     database = inside(root, "database/jobs.sqlite3")
     with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
+        db.execute("BEGIN")
+        if orders.group_routes(orders.overrides(orders.load(db))):
+            raise SystemExit("use claim-group --id with the original task ID")
         print(json.dumps(prepare(root, db, sys.argv[1], json.load(sys.stdin))))

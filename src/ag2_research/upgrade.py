@@ -1,4 +1,4 @@
-"""Explicit policy upgrades. Unchanged v2, v3 and v4 projects can migrate live."""
+"""Explicit policy upgrades. Unchanged v2 through v5 projects can migrate live."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from contextlib import closing
 from importlib.resources import files
 from pathlib import Path
 
-from .policy import FABLE, SONNET, checked_root, encode, inside, profile
+from .policy import FABLE, SONNET, checked_root, encode, inside, profile, v5_profile
 from .queue import _meta, _path
 
 
@@ -38,7 +38,7 @@ def _snapshot(db_path: Path, checkpoint: Path) -> None:
 
 
 def _v3_profile() -> dict:
-    previous = profile()
+    previous = v5_profile()
     previous["schema"] = 3
     del previous["contribution_tracks"]
     previous["priority_percent"] = {"discovery": 50, "atlas": 25, "explanation": 15, "model": 10}
@@ -65,19 +65,22 @@ def _unique_fields(pairs: list[tuple]) -> dict:
 def _source_version(original: bytes, live: bool) -> int:
     prior = json.loads(original, object_pairs_hook=_unique_fields)
     version = prior.get("schema") if isinstance(prior, dict) else None
-    if type(version) is not int or version not in (1, 2, 3, 4):
+    if type(version) is not int or version not in (1, 2, 3, 4, 5):
         raise ValueError("unknown project policy")
     # Canonical JSON distinguishes booleans, integers and floats even when
     # Python considers them equal. The database also pins the original bytes.
     policy = encode(prior)
-    if version == 4:
-        if policy != encode({**profile(), "schema": 4}):
+    if version == 5:
+        if policy != encode(v5_profile()):
+            raise ValueError("expected the unchanged v5 profile")
+    elif version == 4:
+        if policy != encode({**v5_profile(), "schema": 4}):
             raise ValueError("expected the unchanged v4 profile")
     elif version == 3:
         if policy != encode(_v3_profile()):
             raise ValueError("expected the unchanged v3 profile")
     elif live and (version != 2 or policy != encode(_v2_profile())):
-        raise ValueError("live migration requires the unchanged v2, v3 or v4 profile")
+        raise ValueError("live migration requires the unchanged v2 through v5 profile")
     return version
 
 
@@ -102,6 +105,39 @@ def _checkpoint_profile(root: Path, archive: Path, old: str, prior_guide: bytes)
         ):
             raise ValueError("invalid prior checkpoint")
     return original
+
+
+def _archive_workspace(root, stage, db):
+    external = "../../AGENTS.md"
+    corrections = []
+    if db.execute("SELECT 1 FROM meta WHERE key='input_versions_v5_sha256'").fetchone():
+        ledger = inside(root, "checkpoints/input-versions-v5.json").read_bytes()
+        if hashlib.sha256(ledger).hexdigest() != _meta(db, "input_versions_v5_sha256"):
+            raise ValueError("altered version history")
+        corrections = [item for item in json.loads(ledger) if item["input"] == external]
+    previous = {}
+    for folder in ("checkpoints", "hypotheses"):
+        for file in sorted((root / folder).glob("*.sha256")):
+            ref = str(file.relative_to(root))
+            for line in inside(root, ref).read_text().splitlines():
+                expected, sep, rel = line.partition("  ")
+                if sep and rel == external:
+                    previous[ref] = expected
+    if not corrections and not previous:
+        return
+    host = root.parents[1] / "AGENTS.md"
+    if host.is_symlink():
+        raise ValueError("linked workspace instructions")
+    saved = host.read_bytes()
+    digest = hashlib.sha256(saved).hexdigest()
+    if any(item["current"] != digest for item in corrections):
+        raise ValueError("unreviewed change to former workspace instructions")
+    for ref, expected in previous.items():
+        if expected != digest and not any(ref in item.get("references", [])
+                and item["registered"] == expected for item in corrections):
+            raise ValueError("unreviewed workspace reference in " + ref)
+    (stage / "workspace.md").write_bytes(saved)
+    (stage / "workspace-refs.json").write_text(encode(previous))
 
 
 def upgrade(root: Path, old: str, new: str, prior_guide: bytes, *, live: bool = False) -> dict:
@@ -166,6 +202,10 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes, *, live: bool = 
             with tempfile.TemporaryDirectory(dir=archive.parent) as tmp:
                 stage = Path(tmp)
                 _snapshot(source, stage)
+                # Remember exactly which pre-existing manifests referenced
+                # the workspace guide, even on a v5 host with no corrections.
+                if version == 5:
+                    _archive_workspace(root, stage, db)
                 (stage / "profile.json").write_bytes(original)
                 (stage / "AGENTS.md").write_bytes(prior_guide)
                 stage.rename(archive)

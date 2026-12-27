@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from datetime import datetime
@@ -21,9 +22,46 @@ from .policy import (
 
 _MODELS = {ASTRA, FABLE, OPUS, SONNET, SONNET_55}
 _EFFORTS = {"medium", "high", "xhigh", "max"}
-_PARALLEL = "parallel-opus"
-_COMPANION_ROLES = {"hypothesis", "synthesis", "challenge"}
-_ORDER_ROLES = ROLES.keys() | {_PARALLEL}
+OPUS_PEER = "parallel-opus"
+FABLE_PEER = "parallel-fable"
+PEERS = (OPUS_PEER, FABLE_PEER)
+TRIOS = ("hypothesis", "synthesis", "challenge")
+GROUPS = {role: PEERS for role in TRIOS} | {
+    "direction": (OPUS_PEER,),
+    "methods": (OPUS_PEER,),
+}
+_ORDER_ROLES = ROLES.keys() | set(PEERS)
+_PREFIXES = tuple(peer + "-" for peer in PEERS)
+
+
+def is_peer(task: str) -> bool:
+    return task.startswith(_PREFIXES)
+
+
+def peer_id(source: str, peer: str = OPUS_PEER) -> str:
+    """Keep the v5 Opus ID, including its long-ID hash, across upgrades."""
+    if peer not in PEERS or is_peer(identity(source)):
+        raise ValueError("invalid peer or nested parallel assignment")
+    prefix = peer + "-"
+    if len(prefix + source) > 96:
+        source = hashlib.sha256(source.encode("ascii")).hexdigest()
+    return prefix + source
+
+
+def group_routes(routes: dict) -> dict:
+    """The new companion key enables atomic groups. An Opus-only v5 replay stays manual."""
+    if FABLE_PEER not in routes:
+        return {}
+    groups = {}
+    for role, peers in GROUPS.items():
+        names = (role, *peers)
+        if any(len(routes.get(key, ())) != 1 for key in names):
+            raise ValueError(f"expected complete single-step parallel routes for {role}")
+        members = [routes[key][0] for key in names]
+        if len({model for model, _ in members}) != len(members):
+            raise ValueError(f"expected distinct parallel models for {role}")
+        groups[role] = members
+    return groups
 
 
 def _validate(order: dict) -> None:
@@ -41,6 +79,8 @@ def _validate(order: dict) -> None:
     routes = order["routes"]
     if not isinstance(routes, dict) or not routes or routes.keys() - _ORDER_ROLES:
         raise ValueError("expected a nonempty map of known roles")
+    if order["id"] == "user-20261228-0109" and not (GROUPS.keys() | set(PEERS)) <= routes.keys():
+        raise ValueError("missing parallel routes in the v6 order")
     for role, steps in routes.items():
         if not isinstance(steps, list) or not 1 <= len(steps) <= 3:
             raise ValueError(f"expected one to three steps for {role}")
@@ -90,6 +130,8 @@ def record(db: sqlite3.Connection, order: dict) -> dict:
         if tuple(prior) != (stamp, routes):
             raise ValueError("order ID reused with changed contents")
         return {"id": key, "changed": False}
+    # Check the merged assignment before exposing a new order to any claimant.
+    group_routes(overrides(load(db)) | order["routes"])
     try:
         db.execute(
             """INSERT INTO model_orders(id, effective_kst, routes, after_attempt_rowid)
@@ -116,7 +158,7 @@ def load(db: sqlite3.Connection) -> list[tuple[int, dict]]:
     ]
 
 
-def _overrides(ledger, first_rowid: int | None = None) -> dict:
+def overrides(ledger, first_rowid: int | None = None) -> dict:
     routes = {}
     for boundary, order in ledger:
         # An order only governs tasks whose first attempt was inserted after it.
@@ -128,9 +170,13 @@ def _overrides(ledger, first_rowid: int | None = None) -> dict:
 
 def describe(db: sqlite3.Connection) -> dict:
     ledger = load(db)
-    effective = {role: [list(step) for step in ROUTES[info[1]]] for role, info in ROLES.items()}
-    effective.update(_overrides(ledger))
-    return {"history": [order for _, order in ledger], "effective_routes": effective}
+    effective = {role: [list(step) for step in steps] for role, steps in ROUTES.items()}
+    patched = overrides(ledger)
+    effective.update(patched)
+    result = {"history": [order for _, order in ledger], "effective_routes": effective}
+    if groups := group_routes(patched):
+        result["effective_groups"] = groups
+    return result
 
 
 def route_for(db, ledger, task: str, role: str, *, first_claim=False) -> list | None:
@@ -143,14 +189,20 @@ def route_for(db, ledger, task: str, role: str, *, first_claim=False) -> list | 
         if not row:
             return None
         first = row[0]
-    routes = _overrides(ledger, first)
-    if role in _COMPANION_ROLES and task.startswith(_PARALLEL + "-") and _PARALLEL in routes:
-        return routes[_PARALLEL]
+    routes = overrides(ledger, first)
+    # Resolve prefix semantics at the same boundary as the model order. Older
+    # direction/methods tasks never used a companion, even with a matching ID.
+    peers = GROUPS.get(role, ()) if FABLE_PEER in routes else ((OPUS_PEER,) if role in TRIOS else ())
+    for peer in peers:
+        if task.startswith(peer + "-") and peer in routes:
+            return routes[peer]
     return routes.get(role)
 
 
-def can_retry(db, role: str, attempt: sqlite3.Row) -> bool:
-    steps = route_for(db, load(db), attempt["task"], role)
+def can_retry(db, role: str, attempt: sqlite3.Row, *, ledger=None) -> bool:
+    if ledger is None:
+        ledger = load(db)
+    steps = route_for(db, ledger, attempt["task"], role)
     number, model, effort = attempt["number"], attempt["model"], attempt["effort"]
     if steps is None:
         return has_next(role, number, model, effort)

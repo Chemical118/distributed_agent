@@ -19,8 +19,8 @@ PIN = "input_versions_v5_sha256"
 EXTERNAL = "../../AGENTS.md"
 
 
-POLICY = "checkpoints/policy-v5.sha256"
-POLICY_PIN = "policy_v5_sha256"
+POLICY = "checkpoints/policy-v6.sha256"
+POLICY_PIN = "policy_v6_sha256"
 
 
 def check_live(root, meta):
@@ -39,14 +39,27 @@ def init_policy(root):
     with queue._transaction(write=True) as db:
         meta = dict(db.execute("SELECT key,value FROM meta"))
         check_live(root, meta)
-        script = "checkpoints/audit-policy-v5.py"
+        script = "checkpoints/audit-policy-v6.py"
         if inside(root, script).read_bytes() != Path(__file__).read_bytes():
             raise ValueError("installed audit script differs")
         names = ["AGENTS.md", "config/profile.json", script]
         previous = snapshots(root, meta)
         if previous:
-            names.append("checkpoints/" + list(previous)[-1])
+            predecessor = "checkpoints/" + list(previous)[-1]
+            if predecessor.endswith("policy-v5.sha256"):
+                if meta.get("policy_v5_sha256") != digest(inside(root, predecessor)):
+                    raise ValueError("prior policy manifest changed")
+            names.append(predecessor)
+            archive = previous.get("policy-v5.sha256")
+            if archive is not None and (archive / "workspace-refs.json").is_file():
+                names.extend(str((archive / file).relative_to(root))
+                             for file in ("workspace.md", "workspace-refs.json"))
         contents = "".join(f"{digest(inside(root, name))}  {name}\n" for name in names).encode()
+        if (root.parents[1] / "AGENTS.md").exists():
+            host = root.parents[1] / "AGENTS.md"
+            if host.is_symlink():
+                raise ValueError("linked workspace instructions")
+            contents += f"{digest(host)}  {EXTERNAL}\n".encode()
         pin = hashlib.sha256(contents).hexdigest()
         if meta.get(POLICY_PIN, pin) != pin:
             raise ValueError("existing policy seal differs")
@@ -63,7 +76,8 @@ def init_policy(root):
 
 
 def snapshots(root, meta):
-    names = {1: "inputs.sha256", 2: "policy72.sha256", 3: "policy-v3.sha256", 4: "policy-v4.sha256"}
+    names = {1: "inputs.sha256", 2: "policy72.sha256", 3: "policy-v3.sha256", 4: "policy-v4.sha256",
+             5: "policy-v5.sha256"}
     revisions = [(i, meta[f"v{i}_revision"]) for i in names if f"v{i}_revision" in meta]
     following = [rev for _, rev in revisions[1:]] + [meta["revision"]]
     return {names[i]: root / "checkpoints" / f"policy-{old[:12]}-{new[:12]}"
@@ -114,6 +128,10 @@ def matches(path, expected):
 def inspect_inputs(root, rules, archived, records):
     bad, verified = [], []
     remaining = set(rules)
+    former = archived.get("policy-v5.sha256")
+    external_refs = {}
+    if former is not None and (former / "workspace-refs.json").is_file():
+        external_refs = json.loads((former / "workspace-refs.json").read_text())
 
     def check(ref, rel, expected, path):
         item = rules.get((ref, rel))
@@ -154,7 +172,13 @@ def inspect_inputs(root, rules, archived, records):
                 path = root.parents[1] / "AGENTS.md" if rel == EXTERNAL else root / rel
                 if sub == "checkpoints" and manifest.name in archived and rel in ("AGENTS.md", "config/profile.json"):
                     path = archived[manifest.name] / path.name
-                check(str(manifest.relative_to(root)), rel, expected, path)
+                ref = str(manifest.relative_to(root))
+                if rel == EXTERNAL and ref in external_refs:
+                    if external_refs.pop(ref) != expected:
+                        bad.append([ref, rel, "altered historical reference"])
+                    path = former / "workspace.md"
+                check(ref, rel, expected, path)
+    bad.extend([ref, EXTERNAL, "missing historical reference"] for ref in sorted(external_refs))
     bad.extend([ref, rel, "missing reference"] for ref, rel in sorted(remaining))
     return checked, bad, verified
 
@@ -168,7 +192,7 @@ def audit(root, *, pin=None):
         meta = dict(db.execute("SELECT key,value FROM meta"))
         check_live(root, meta)
         if not matches(inside(root, POLICY), meta.get(POLICY_PIN)):
-            raise ValueError("missing or changed policy-v5.sha256")
+            raise ValueError("missing or changed policy-v6.sha256")
         registered = meta.get(PIN)
         if pin is not None and registered not in (None, pin):
             raise ValueError("existing history cannot be replaced")
@@ -189,7 +213,7 @@ def audit(root, *, pin=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--init-policy", action="store_true", help="seal a reviewed v5 installation")
+    mode.add_argument("--init-policy", action="store_true", help="seal a reviewed v6 installation")
     mode.add_argument("--pin-reviewed", metavar="SHA256", help="one-time registration of reviewed historical inputs")
     args = parser.parse_args()
     if args.init_policy:

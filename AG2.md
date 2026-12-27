@@ -20,18 +20,22 @@ Both `start` and `resume` launch Codex. Each requires a clean checkout and the e
 
 Finish or stop the old coordinator before restarting the same command. Restarting creates a fresh conversation over the durable queue. Review outstanding tickets before reassigning work. A changed commit, profile or local instructions will not overwrite prior state. Check changes and retain a separate record of any migration.
 
-### Migrate an existing run to v5
+### Migrate an existing run to v6
 
-Keep the old source revision pinned in the queue until the migration. For a v3 or v4 installation with unmodified policy files, keep work in progress running, briefly hold new claims, and use the queue's exact prior revision. The offline path omits `--live` and requires a drained coordinator. Back up user files before any migration.
+Keep the old source revision pinned in the queue until the migration. For a v3, v4 or v5 installation with unmodified policy files, keep work in progress running, briefly hold new claims, and use the queue's exact prior revision. The offline path omits `--live` and requires a drained coordinator. Back up user files before any migration.
 
 ```bash
 export PYTHONPATH="$PWD/src"
 work=../research/ag2_output_discover_dist
 previous_commit=$(python -B -m ag2_research --root "$work" status | python -c 'import json, sys; print(json.load(sys.stdin)["revision"])')
 python -B -m ag2_research --root "$work" upgrade-policy --from-revision "$previous_commit" --live
+# Apply the earlier order only when absent and no later order is already active.
 python -B -m ag2_research --root "$work" model-order scripts/ag2_workspace/model-orders/user-20261226-1727.json
+python -B -m ag2_research --root "$work" model-order scripts/ag2_workspace/model-orders/user-20261228-0109.json
 python -B -m ag2_research --root "$work" model-orders
 ```
+
+When upgrading a live v5 workspace, migrate the queue **before** installing the new shared instructions. The migration archives the exact previously reviewed workspace guide. Then follow the [workspace update instructions](scripts/ag2_workspace/README.md) and seal the new policy.
 
 Run the upgrade only when the old revision differs from the target. The migration verifies the original, saves the old guide, profile and consistent SQLite snapshot, and changes managed files and metadata under a write lock. The old verified v2 routing upgrade is also supported. Repeating the same migration with the original revision is idempotent. Reload the instructions, current user orders, queue state and 12-hour report process when updating live. Existing seed decisions, attempts, budget and report clock are preserved. Record new evidence under a new ID.
 
@@ -47,12 +51,15 @@ export PAPER_READER_CACHE="$PWD/../research/ag2_output_discover_dist/literature/
 cd ../research/ag2_output_discover_dist
 python -B -m ag2_research profile
 python -B -m ag2_research init
+orders=../../distributed_agent/scripts/ag2_workspace/model-orders
+python -B -m ag2_research model-order "$orders/user-20261226-1727.json"
+python -B -m ag2_research model-order "$orders/user-20261228-0109.json"
 python -B -m ag2_research seed
 python -B -m ag2_research status
 python -B -m ag2_research claim --count 16
 ```
 
-A claim is a reservation. It returns native `spawn_agent` arguments and a ticket. The coordinator calls the tool and immediately records its actual agent ID. There is no automatic model call from Python. Jobs occupy a slot until they are closed. The global cap is 16 active assignments. The scheduler prioritizes five survey, five analysis, three discovery and three review slots, lending unused capacity to ready work. The initial portfolio contains 12 jobs. Prepare independent follow-ups in advance and refill as work finishes. Stagger starts and respect provider backoff when rate limited.
+A claim is a reservation. It returns native `spawn_agent` arguments and a ticket. The coordinator calls the tool and immediately records its actual agent ID. There is no automatic model call from Python. Jobs occupy a slot until they are closed. The global cap is 16 active assignments. There are no reserved slots or minimum concurrency. Schedule only work justified by the current decisions. Bulk claims reserve individual work. For a new parallel job, register its base ID once and use `claim-group --id ID`. All tickets must fit. Bind and settle each independent member separately. Respect provider backoff and keep the results of completed members if another fails.
 
 ```bash
 python -B -m ag2_research bind "$ticket" "$agent_id"
@@ -67,7 +74,7 @@ Each attempt owns a distinct `experiments/<id>/<attempt>/` directory. Its report
 
 Use `negative` for measured negatives and `blocked` for inaccessible work. A candidate requires a nested, [evidence-backed record](src/ag2_research/evidence.py). See the [offline examples](tests/test_ag2_evidence.py). Only a separately logged verification report with a matching hash and verified_candidate_id can satisfy the final queue review check. File identity is checked mechanically. Scientific validity and cohort independence still require review.
 
-Use `fail TICKET failed REASON` only after confirming the native attempt stopped. Check `model-orders` for effective assignments and `profile` for the versioned defaults. The supplied user order routes Sonnet 5.6 xhigh → Sonnet 5.5 xhigh → Astra medium and ordinary Opus xhigh → Astra high. Hypothesis, synthesis and challenge use two separately registered tasks for Astra xhigh and Opus xhigh, each with no fallback. Both use slots. Record access or safety restrictions as blocked. Never steal a lease. Submit arrays with `add FILE` as described in the [session guide](src/ag2_research/session.md).
+Use `fail TICKET failed REASON` only after confirming the native attempt stopped. Check `model-orders` for effective assignments and `profile` for the versioned defaults. The supplied user order routes Sonnet 5.6 xhigh → Sonnet 5.5 xhigh → Astra medium and ordinary Opus xhigh → Astra high. Hypothesis, synthesis and challenge use Astra xhigh, Opus xhigh and Fable high together. Direction and methods use Astra xhigh and Opus xhigh. Modeling uses Astra xhigh. These assignments have no fallback. See the [complete role map](src/ag2_research/session.md) and [local ledger](scripts/ag2_workspace/LEDGER.md). Record access or safety restrictions as blocked. Never steal a lease. Submit arrays with `add FILE` as described in the [session guide](src/ag2_research/session.md).
 
 For formal verification and submission tasks, predeclare the same `track` and use that track in the candidate. Ordinary exploration may omit it. The [evidence contract](EVIDENCE.md) describes per-track validation and all required gates. Keep rejected work and early leads separate. The 12-hour queue report groups declared tracks, leaving older untagged entries unclassified.
 
@@ -115,4 +122,4 @@ PYTHONPATH=src python -B -m unittest discover -s tests -p 'test_ag2_*.py'
 
 The tests use disposable directories, invented measurements and a fake CLI. The mount check is skipped on machines without user namespaces. The exchange tests use a separate tmux socket and synthetic ballots. No credentials are needed.
 
-The v5 [hold and audit procedure](scripts/ag2_workspace/README.md#보류와-과거-입력-검사) separates pending work from explicit holds. A hold applies to queued IDs only, including unstarted retries. Keep old hash lists and archived policies in place and use the v5 checker after migration.
+The v6 [hold and audit procedure](scripts/ag2_workspace/README.md#보류와-과거-입력-검사) separates pending work from explicit holds. A hold applies to queued IDs only, including unstarted retries. Keep old hash lists and archived policies in place and use the v6 checker after migration.

@@ -1,0 +1,11 @@
+[Unit]
+Description=Private AG2 research index for %i
+
+[Service]
+Type=oneshot
+UMask=0077
+WorkingDirectory=%h/95_genome_research
+ExecStart="@PYTHON@" -I -B %h/95_genome_research/distributed_agent/scripts/ag2_workspace/ledger.py sync %i
+NoNewPrivileges=yes
+Nice=10
+TimeoutStartSec=20min

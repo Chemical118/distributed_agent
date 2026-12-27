@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from ag2_research.policy import FABLE, PROJECT, digest, profile
+from ag2_research.policy import FABLE, PROJECT, digest, profile, v5_profile
 from ag2_research.queue import Queue, initialize
 from ag2_research.upgrade import _replace, upgrade
 
@@ -19,7 +19,7 @@ PRIOR = b"prior session instructions\n"
 
 
 def v3_profile():
-    current = profile()
+    current = v5_profile()
     return {
         "schema": 3,
         "main": current["main"],
@@ -180,8 +180,40 @@ class UpgradeTests(unittest.TestCase):
             upgrade(self.root, OLD, NEW, PRIOR, live=True)
         self.assertEqual(self.jobs.status(), self.before)
 
+    def test_v5_guide_references_outside_inputs_without_a_correction(self):
+        self.install_profile(json.dumps(v5_profile()).encode())
+        host = self.root.parents[1] / "AGENTS.md"
+        host.write_text("previous workspace")
+        ref = "hypotheses/other.sha256"
+        (self.root / ref).write_text(f"{digest(host)}  ../../AGENTS.md\n")
+        backup = Path(self.migrate(live=True)["backup"])
+        self.assertEqual(json.loads((backup / "workspace-refs.json").read_text()), {ref: digest(host)})
+        self.assertEqual((backup / "workspace.md").read_bytes(), host.read_bytes())
+
+    def test_live_v5_pins_prior_host_guide_and_preserves_holds(self):
+        self.install_profile(json.dumps(v5_profile()).encode())
+        self.jobs.hold(["fresh"], "decision")
+        before = self.contents()
+        host = self.root.parents[1] / "AGENTS.md"
+        host.write_text("previous guide")
+        ledger = self.root / "checkpoints/input-versions-v5.json"
+        ledger.write_text(json.dumps([{"input": "../../AGENTS.md", "current": digest(host)}]))
+        with self.jobs._transaction(write=True) as db:
+            db.execute("INSERT INTO meta VALUES('input_versions_v5_sha256', ?)", (digest(ledger),))
+        host.write_text("unreviewed")
+        with self.assertRaisesRegex(ValueError, "unreviewed"):
+            self.migrate(live=True)
+        host.write_text("previous guide")
+        result = self.migrate(live=True)
+        self.assertEqual((Path(result["backup"]) / "workspace.md").read_bytes(), host.read_bytes())
+        self.assertEqual(self.contents()["tasks"], before["tasks"])
+        self.assertEqual(self.contents()["attempts"], before["attempts"])
+        self.assertEqual(self.contents()["meta"]["v5_revision"], OLD)
+        self.assertEqual(self.jobs.status()["counts"]["held"], 1)
+        self.assertFalse(self.migrate(live=True)["changed"])
+
     def test_live_v4_preserves_claims_history_and_existing_model_orders(self):
-        previous = {**profile(), "schema": 4}
+        previous = {**v5_profile(), "schema": 4}
         self.install_profile(json.dumps(previous).encode())
         with patch("ag2_research.queue.profile", return_value=previous):
             item = self.jobs.claim()[0]
@@ -199,7 +231,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertFalse(self.migrate(live=True)["changed"])
 
     def test_live_v4_rejects_modified_policy(self):
-        self.install_profile(json.dumps({**profile(), "schema": 4, "parallel_limit": 18}).encode())
+        self.install_profile(json.dumps({**v5_profile(), "schema": 4, "parallel_limit": 18}).encode())
         with self.assertRaisesRegex(ValueError, "unchanged v4"):
             self.migrate(live=True)
 
@@ -245,14 +277,18 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(self.guide.read_bytes(), self.new_guide)
         self.assertEqual(self.cfg.read_bytes(), self.new_profile)
         current = json.loads(self.new_profile)
-        self.assertEqual(current.pop("schema"), 5)
+        self.assertEqual(current.pop("schema"), 6)
         self.assertCountEqual(
             current.pop("contribution_tracks"),
             ["discovery", "model", "method", "interpretation", "resource"],
         )
         prior = v3_profile()
         del prior["schema"], prior["priority_percent"]
-        self.assertEqual(current, prior)
+        self.assertEqual(current["main"], prior["main"])
+        self.assertEqual(current["parallel_limit"], 16)
+        self.assertEqual(current["heads"], prior["heads"])
+        self.assertEqual(current["report_hours"], prior["report_hours"])
+        self.assertTrue(set(prior["roles"]) <= set(current["roles"]))
 
         self.jobs.bind(fresh["ticket"], "after-upgrade")
         self.assertEqual(self.jobs.fail(retry["ticket"], "failed", "mock")["state"], "queued")

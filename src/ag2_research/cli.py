@@ -10,6 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import access
 from .policy import checked_root, encode, inside, profile
 from .queue import RETRYABLE, Queue, initialize
 from .start import seed
@@ -50,6 +51,8 @@ def configure(parser):
     review.add_argument("id")
     review.add_argument("decision", choices=("covered", "gap", "deferred", "restricted"))
     review.add_argument("--note", required=True)
+    resume_jobs = commands.add_parser("resume-refusals", help="preview eligible historical single-job refusals")
+    resume_jobs.add_argument("--apply", action="store_true", help="queue the approved unused routes once")
     sent = commands.add_parser("repair-sent", help="acknowledge a native send_input submission")
     sent.add_argument("ticket")
     sent.add_argument("submission")
@@ -81,6 +84,29 @@ def configure(parser):
         help="only refusal advances the route. Use settle for service failures and missing files.",
     )
     fail.add_argument("detail")
+    human = commands.add_parser("request-data-access", help="record a required human action before sending")
+    human.add_argument("--kind", required=True, choices=sorted(access.STEPS))
+    plan = commands.add_parser("plan-application", help="check non-sensitive facts before routine submission")
+    plan.add_argument("file", help="local JSON booleans and enums only")
+    for cmd in (human, plan):
+        origin = cmd.add_mutually_exclusive_group(required=True)
+        origin.add_argument("--step", help="local checkpoint ID for main's direct work")
+        origin.add_argument("--ticket", help="worker ticket")
+        cmd.add_argument("--dataset-id", required=True)
+        cmd.add_argument("--scope", required=True, help="local ID for resource, version and purpose")
+    receipt = commands.add_parser("application-receipt", help="record verified submission status")
+    receipt.add_argument("submission_id")
+    receipt.add_argument("receipt", choices=("received", "not_submitted"))
+    prompt = commands.add_parser("access-prompt", help="retrieve a pending question for native delivery")
+    prompt.add_argument("request_id")
+    handoff = prompt.add_mutually_exclusive_group()
+    handoff.add_argument("--vm-tab", help="public local tab label only")
+    handoff.add_argument("--vm-unavailable", action="store_true")
+    asked = commands.add_parser("access-asked", help="acknowledge a delivered native user question")
+    asked.add_argument("request_id")
+    resume = commands.add_parser("resume-main-access", help="acknowledge resumption of a direct main step")
+    resume.add_argument("request_id")
+    resume.add_argument("--step", required=True)
     request = commands.add_parser(
         "await-data-access",
         help="pause a ticket while awaiting the user's answer about access to a specific dataset",
@@ -91,7 +117,8 @@ def configure(parser):
     resolve = commands.add_parser("resolve-data-access", help="record verified access or the user's denial")
     resolve.add_argument("request_id")
     resolve.add_argument("--dataset-id", required=True)
-    resolve.add_argument("decision", choices=("granted", "denied"))
+    resolve.add_argument("decision", choices=("granted", "denied", "later"))
+    resolve.add_argument("--verified", action="store_true", help="actual access and scope have been verified")
     commands.add_parser("report", help="write the next due progress report").add_argument(
         "--now", action="store_true"
     )
@@ -151,6 +178,8 @@ def _dispatch(args):
         return queue.review_holds(args.ids, args.reason)
     if op == "record-review":
         return queue.record_review(args.id, args.decision, args.note)
+    if op == "resume-refusals":
+        return queue.resume_refusals(apply=args.apply)
     if op == "repair-sent":
         return queue.repair_sent(args.ticket, args.submission)
     if op == "claim":
@@ -167,12 +196,25 @@ def _dispatch(args):
         return queue.complete(args.ticket)
     if op == "fail":
         return queue.fail(args.ticket, args.cause, args.detail)
+    if op in ("request-data-access", "plan-application"):
+        origin = dict(dataset_id=args.dataset_id, scope=args.scope, step=args.step, ticket=args.ticket)
+        if op == "request-data-access":
+            return queue.request_data_access(kind=args.kind, **origin)
+        return queue.application_plan(access.read_object(inside(root, args.file)), **origin)
+    if op == "application-receipt":
+        return queue.application_receipt(args.submission_id, args.receipt)
+    if op == "access-prompt":
+        return queue.access_prompt(args.request_id, vm_tab=args.vm_tab, unavailable=args.vm_unavailable)
+    if op == "access-asked":
+        return queue.access_asked(args.request_id)
+    if op == "resume-main-access":
+        return queue.resume_main_access(args.request_id, args.step)
     if op == "await-data-access":
         return queue.await_data_access(
             args.ticket, dataset_id=args.dataset_id, request_id=args.request_id
         )
     if op == "resolve-data-access":
-        return queue.resolve_data_access(args.request_id, args.dataset_id, args.decision)
+        return queue.resolve_data_access(args.request_id, args.dataset_id, args.decision, verified=args.verified)
     if op == "status":
         return queue.status()
     if op == "report":

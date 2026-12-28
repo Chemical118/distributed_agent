@@ -14,7 +14,8 @@ _REPORTS = {"report", "candidate", "negative"}
 _COVERED = _REPORTS | {"covered"}
 _TECHNICAL = {"failed", "invalid", "interrupted", "timeout"}
 _DECISIONS = {"covered": "충족", "gap": "공백", "deferred": "유보", "restricted": "제한"}
-_ACTIONS = {"retry_same", "send_input", "submitted", "granted", "resumed"}
+_RESUMPTIONS = {"requeued": "대기열 재등록", "restart": "첫 시도 착수", "delivered": "원 과제 완료"}
+_ACTIONS = {"retry_same", "send_input", "submitted", "granted", "resumed"} | _RESUMPTIONS.keys()
 _GAPS = {"refused", "technical", "restriction", "unknown", "unclassified", DATA_REQUEST,
          "send_input", "denied", "review", "gap", "restricted"}
 _METRICS = {
@@ -43,11 +44,22 @@ class _Member:
     gap_at: float = -inf
 
 
-def _events(db, tables):
-    """Emit closed attempts in route order, then actions and superseding decisions."""
-    for task, at, outcome in db.execute(
-        "SELECT task,ended,outcome FROM attempts ORDER BY task,number"
+def _events(db, tables, plans):
+    """Emit each attempt once, with separate milestones for one-off resumptions."""
+    for task, (_, queued) in plans.items():
+        yield task, queued, "requeued"
+    delivered = set()
+    for task, number, started, at, outcome in db.execute(
+        "SELECT task,number,started,ended,outcome FROM attempts ORDER BY task,number"
     ):
+        if task in plans:
+            prior, queued = plans[task]
+            if number > prior and started is not None and started >= queued:
+                if number == prior + 1:
+                    yield task, started, "restart"
+                if outcome in _REPORTS and at is not None and at >= started and task not in delivered:
+                    delivered.add(task)
+                    yield task, at, "delivered"
         if outcome in _TECHNICAL:
             outcome = "technical"
         elif outcome in {"safety", "access"}:
@@ -78,13 +90,6 @@ def _events(db, tables):
 
     if "task_holds" in tables:
         yield from db.execute("SELECT task,held_at,'held' FROM task_holds")
-    if "hold_reviews" in tables:
-        for task, held, released in db.execute("SELECT task,held_at,released_at FROM hold_reviews"):
-            yield task, held, "held"
-            yield task, released, "review"
-    if "review_decisions" in tables:
-        for task, at, decision in db.execute("SELECT task,recorded_at,decision FROM review_decisions"):
-            yield task, at, decision if decision in _DECISIONS else "unknown"
 
 
 def _groups(db, tables, members, end):
@@ -105,7 +110,7 @@ def _groups(db, tables, members, end):
             scientific.add(source)
         # A current state without a dated receipt belongs only in the cumulative view.
         if ((state == "held" and "task_holds" not in tables)
-                or (state == "reviewed" and "review_decisions" not in tables)
+                or (state == "reviewed" and not tables.intersection({"review_decisions", "resumption_decisions"}))
                 or (task not in members and state in {"review", "reviewed", "failed", "blocked", "held"})):
             members[task].status = state if state in {"review", "held"} else "unknown"
             members[task].first_issue = -inf
@@ -146,20 +151,40 @@ def recovery_lines(db: sqlite3.Connection, start: int, end: int) -> list[str]:
     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     period, total = Counter(), Counter()
     members = defaultdict(_Member)
-    for task, at, event in _events(db, tables):
+    plans = {}
+    if "refusal_resumptions" in tables:
+        plans = {task: (prior, queued) for task, prior, queued in db.execute(
+            "SELECT task,prior_number,queued_at FROM refusal_resumptions WHERE queued_at<?", (end,))}
+
+    def record(task, at, event, *, original_review=False):
         member = members[task]
         if at is None or at >= end:
-            continue
+            return
         total[event] += 1
         if at >= start:
             period[event] += 1
         member.changed = max(member.changed, at)
         if event not in _REPORTS:
             member.first_issue = min(member.first_issue, at)
-        if event not in _ACTIONS:
+        # Preserve receipt dates, but don't let the archived hold or review
+        # override a restart, even when all receipts share the same second.
+        historical = original_review and task in plans and at <= plans[task][1]
+        if not historical and event not in _ACTIONS:
             member.status = event
         if event in _GAPS:
             member.gap_at = max(member.gap_at, at)
+
+    for task, at, event in _events(db, tables, plans):
+        record(task, at, event)
+    if "hold_reviews" in tables:
+        for task, held, released in db.execute("SELECT task,held_at,released_at FROM hold_reviews"):
+            record(task, held, "held", original_review=True)
+            record(task, released, "review", original_review=True)
+    for table in ("review_decisions", "resumption_decisions"):
+        if table in tables:
+            for task, at, decision in db.execute(f"SELECT task,recorded_at,decision FROM {table}"):
+                record(task, at, decision if decision in _DECISIONS else "unknown",
+                       original_review=table == "review_decisions")
 
     groups, scientific, unmapped = _groups(db, tables, members, end)
     counts = defaultdict(Counter)
@@ -206,6 +231,9 @@ def recovery_lines(db: sqlite3.Connection, start: int, end: int) -> list[str]:
     if any(total[key] for key in _DECISIONS):
         lines.extend(["", "검토 판정(기간/누적) · " + " · ".join(
             f"{label} {period[key]}/{total[key]}" for key, label in _DECISIONS.items())])
+    if total["requeued"]:
+        lines.extend(["", "과거 거절 과제 재개(기간/누적) · " + " · ".join(
+            f"{label} {period[key]}/{total[key]}" for key, label in _RESUMPTIONS.items())])
     lines.extend(["", "| 복구 대상 | " + " | ".join(_COLUMNS) + " |", "|---|" + "---:|" * len(_COLUMNS)])
     for unit in ("원 과제", "그룹 미상 ID"):
         if unit == "그룹 미상 ID" and unit not in counts:

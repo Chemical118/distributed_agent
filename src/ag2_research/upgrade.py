@@ -14,8 +14,9 @@ from contextlib import closing
 from importlib.resources import files
 from pathlib import Path
 
+from . import access, resume
 from .policy import FABLE, SONNET, checked_root, encode, inside, profile, v5_profile, v6_profile
-from .queue import _meta, _path
+from .queue import Queue, _meta, _now, _path
 
 
 def _replace(path: Path, contents: bytes) -> None:
@@ -284,6 +285,18 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes, *, live: bool = 
                 if boundary == old:
                     # Guide-only updates have no corresponding policy manifest.
                     db.execute("INSERT INTO meta VALUES(?,?)", (f"guide_archive_{old}", new))
+            access.install(db)
+            # Existing dist installations take the reviewed queue transition
+            # at upgrade, under the same lock as the preserved pre-upgrade snapshot.
+            resumed = {}
+            if modern and not resume.installed(db):
+                db.row_factory = sqlite3.Row
+                plan = resume.run(Queue(root), db, apply=True, now=_now())
+                if plan.get("evidence_unavailable"):
+                    raise ValueError("cannot verify historical review or assignment records")
+                resumed["refusal_resumptions"] = {
+                    "queued": plan["changed"], "skipped": len(plan["skipped"]),
+                }
             _replace(guide, instructions)
             _replace(cfg, data)
             if cfg.read_bytes() != data:
@@ -307,6 +320,7 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes, *, live: bool = 
         "revision": new,
         "backup": str(archive),
         "previous_attempts_through": last_attempt,
+        **resumed,
     }
 
 

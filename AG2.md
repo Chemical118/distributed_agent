@@ -98,23 +98,60 @@ For an ordinary native completion, review the evidence and run `settle TICKET` *
 
 One recovery is available per assigned model. A native refusal skips recovery. A verified service outage, including a model rate limit or a remote context-compaction failure, triggers a same-model retry. A reply with missing or malformed delivery files triggers correction. A failed recovery uses the next approved model if available. Explicit Retry-After values and the coordinator's pacing limits apply. For HTTP 429 without Retry-After, wait 60 seconds before a retry and 120 seconds after a second rate limit. The queue enforces `retry_at` as a UTC epoch timestamp. No command replays a closed historical assignment.
 
+### Historical refusal recovery
+
+A v8 upgrade takes one transactional pass over stopped individual assignments. The distributed coordinator continues the returned IDs through ordinary claim, spawn, bind, settlement, repair and service retries. It checks `status.pending_refusal_resumptions` when it starts and after each settlement. The migration itself never launches a worker.
+
+`python -B -m ag2_research resume-refusals` previews the decision without issuing work. The authorized upgrade applies it automatically. On a prepared queue without a prior pass, `--apply` performs the same transition under the queue writer lock. No subsequent invocation grants more attempts.
+
+The decision uses recorded refusal outcomes across the whole attempt history, the verified review dispositions, exact input receipts and any manual model substitutions. Restrictions, access waits or denials, active or already queued work, holds, parallel work, resolved or deferred results and incompatible evidence remain excluded. A reviewed hold requires a prior real refusal and an explicit unresolved decision. Only the approved models for that role still unused at transition are retained, in order, under the same task ID. The new route has its own frozen starting position. Normal output and retry checks apply at each step. Prior review records and attempts remain intact.
+
 ### Review without assigning work
 
 After explicit authorization, move specific held jobs to review with `review-holds ID [ID ...] --reason "approval reference"`. This archives the hold, preserves every receipt and excludes the task from automatic claims. Check `pending_review` and document each disposition with `record-review ID covered|gap|deferred|restricted --note "evidence reference"`. The result records what was learned without creating a new dispatch or revising a scientific outcome. Preserve existing restrictions and exhausted attempts.
 
 ### Waiting for dataset access
 
-Only an outstanding request to the user for specific data access qualifies for `blocked`. Follow the [data access procedure](scripts/ag2_exchange/DATA_ACCESS.md). Ask the user via `request_user_input_async`, retain progress and close the stopped worker's ticket with the first command. DATA and ASK are local labels for the dataset and the exact question and scope. Keep credentials, private correspondence and signed URLs outside the queue.
+New workspaces and explicit policy upgrades install a question queue. Existing installations keep their original behavior until upgraded. A question can belong to a main checkpoint, a stopped worker, or both. Dataset, scope, step and tab labels must be public local identifiers. Scope identifies the provider, dataset version and exact use. Keep credentials, signed URLs, identifying personal details and raw data out of these commands.
+
+Whenever a human step is encountered, ask even for an optional source. Never silently discard the step based on perceived scientific value. Keep the checkpoint for a direct investigation in the private handoff notes. For example, a coordinator that encounters a CAPTCHA while checking the catalog can register it immediately.
 
 ```bash
-python -B -m ag2_research await-data-access "$ticket" --dataset-id DATA --request-id ASK
+python -B -m ag2_research request-data-access --step catalog-check --dataset-id sample --scope archive-v1-academic --kind captcha
 python -B -m ag2_research status
-# After the user grants access and the coordinator verifies it
-python -B -m ag2_research resolve-data-access ASK granted --dataset-id DATA
-python -B -m ag2_research claim --id "$task_id"
 ```
 
-Each pending item appears in `pending_data_access` and releases its slot. On confirmation, claim the returned IDs individually. Each receives a new ticket and directory for the original model step, with prior progress available read-only. Other panelists keep their results. For a definitive denial use `denied` in place of `granted`. A deferred reply stays pending. These local commands send nothing externally. Existing `legacy_blocked` receipts cannot be released by an access decision.
+Use the returned request ID for ASK. The coordinator prepares the approved official browser session in the Windows VM, leaves the human check to the user, and runs `access-prompt ASK --vm-tab TAB`. If no tab can be prepared, run `access-prompt ASK --vm-unavailable`. In either case send the native `request_user_input_async` call and acknowledge its success with `access-asked ASK`. Never collect authentication secrets. Only the native coordinator can issue the question. The CLI persists the handoff and supplies arguments. A notice alone is insufficient.
+
+Workers write `access.json` in their attempt folder and stop. It accepts exactly `{"dataset_id":"sample","scope":"archive-v1-academic","kind":"captcha"}`. A matching native completion and `settle` register this before the missing-output check. For ordinary forms use kind `application`. Use `request-data-access --ticket TICKET` with the same dataset, scope and kind options for direct handoff of a stopped worker. One open question covers matching requests. Acknowledgement releases only the waiting worker slots. The legacy `await-data-access` command remains available for pre-existing user questions.
+
+On recovery, inspect `access_actions` and verify delivery before using `access-prompt ASK` again. `pending_data_access` includes delivered questions only. A deferred response stays pending. A denial applies to the associated scope. After the user confirms completion, independently verify access and permitted use before recording a grant.
+
+```bash
+python -B -m ag2_research resolve-data-access ASK granted --dataset-id sample --verified
+# For each changed worker, resume the same model step with its previous progress.
+python -B -m ag2_research claim --id "$task_id"
+# For each main_steps entry, restart at the saved checkpoint and acknowledge.
+python -B -m ag2_research resume-main-access ASK --step catalog-check
+```
+
+Use `later` or `denied` without `--verified` for other responses. Check `pending_main_resumes` after a restart. Legacy closed attempts are unaffected.
+
+### Routine applications
+
+The coordinator can submit an ordinary registration or public data request within a user's prior authorization for free noncommercial academic work. Verify service rules, existing applications and the minimum necessary, already confirmed fields. Do not infer institutional authority, ethics approval or signature rights. Use the [data access procedure](scripts/ag2_exchange/DATA_ACCESS.md).
+
+`plan-application FILE --step STEP --dataset-id DATA --scope SCOPE` takes a small JSON file relative to the project. For workers replace `--step STEP` with `--ticket TICKET`. The main checks facts independently of the worker and website text. Use booleans and enumerations only. This example describes an eligible case.
+
+```json
+{"procedure":"data_request","receipt":"not_submitted","human":"none","outage":false,
+ "free":true,"noncommercial":true,"academic":true,"scope_checked":true,
+ "minimum_fields_verified":true,"service_allows":true}
+```
+
+- `procedure` accepts `registration` or `data_request`. `receipt` accepts `not_submitted`, `submitted` or `unknown`. Set `scope_checked` only for an authorized purpose and `service_allows` only for a permitted submission method.
+- `human` accepts `none`, `captcha`, `login`, `mfa`, `email`, `institution`, `signature`, `consent`, `missing_info` or `decision`. Human steps enter the question flow. A standalone technical outage returns `retry_later`.
+- On `submit_application`, the native coordinator submits once through the official process without another user confirmation. The queue reserves the submission first. On `check_status` verify the previous receipt. Use `application-receipt SUBMISSION received` after confirmation, or `not_submitted` only if the service confirms that no application was filed. An interrupted submission stays visible in `pending_application_receipts`. A receipt does not establish data access.
 
 Check `model-orders` for effective assignments and `profile` for the versioned defaults. The supplied user order routes Sonnet 5.6 xhigh → Sonnet 5.5 xhigh → Astra medium and ordinary Opus xhigh → Astra high. Hypothesis, synthesis and challenge use Astra xhigh, Opus xhigh and Fable high together. Direction and methods use Astra xhigh and Opus xhigh. Modeling uses Astra xhigh. These assignments have no fallback. See the [complete role map](src/ag2_research/coordinator.md) and [local ledger](scripts/ag2_workspace/LEDGER.md). Submit arrays with `add FILE` as described in the [session guide](src/ag2_research/coordinator.md).
 

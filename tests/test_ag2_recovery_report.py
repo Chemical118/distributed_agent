@@ -34,6 +34,20 @@ class RecoveryReportTests(unittest.TestCase):
                         (ticket, key, number, started, ended, outcome, PRIVATE, PRIVATE))
         return ticket
 
+    def requeue(self, key, at, prior=1):
+        self.db.execute("""CREATE TABLE IF NOT EXISTS refusal_resumptions(
+            task PRIMARY KEY, prior_number, prior_ticket, steps, queued_at, extra)""")
+        self.db.execute("INSERT INTO refusal_resumptions VALUES(?,?,?,?,?,?)",
+                        (key, prior, f"{PRIVATE}-{key}-{prior}", PRIVATE, at, PRIVATE))
+
+    def reviewed_gap(self, key, held, released, reviewed):
+        self.db.execute("""CREATE TABLE IF NOT EXISTS hold_reviews(
+            task PRIMARY KEY,reason,held_at,released_at,release_reason)""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS review_decisions(
+            task PRIMARY KEY,decision,note,recorded_at)""")
+        self.db.execute("INSERT INTO hold_reviews VALUES(?,?,?,?,?)", (key, PRIVATE, held, released, PRIVATE))
+        self.db.execute("INSERT INTO review_decisions VALUES(?,'gap',?,?)", (key, PRIVATE, reviewed))
+
     def summary(self, start=100, end=200):
         before = self.db.in_transaction
         self.db.execute("PRAGMA query_only=ON")
@@ -79,6 +93,7 @@ class RecoveryReportTests(unittest.TestCase):
         self.assertNotIn("clean", text)
         self.assertNotIn("future", text)
         self.assertNotIn("메인 해석", text)
+        self.assertNotIn("과거 거절 과제 재개", text)
         following, text = self.summary(200, 300)
         self.assertEqual(following["원 과제 · 기간"], (1, 0, 1, 0, 0, 0, 0))
         self.assertEqual(following["원 과제 · 누적"], (2, 0, 1, 0, 0, 0, 0))
@@ -199,6 +214,119 @@ class RecoveryReportTests(unittest.TestCase):
         self.assertIn("`restricted`(제한)", text)
         self.assertNotIn("`restricted`", text.split("메인 해석 필요")[-1])
         self.assertIn("메인 해석 필요 · `gap`, `error`", text)
+
+    def test_historical_gap_requeue_start_and_delivery_have_separate_dates(self):
+        self.job("old", "negative", decision_impact=PRIVATE)
+        self.attempt("old", 90, "refused")
+        self.reviewed_gap("old", 100, 120, 130)
+        self.requeue("old", 150)
+        self.attempt("old", 200, "negative", 2, started=160)
+
+        # Replay earlier windows against the same already-completed task.
+        rows, text = self.summary(90, 100)
+        self.assertEqual(rows["모델 거절 시도"], (1, 1))
+        self.assertEqual(rows["원 과제 · 기간"], (0, 0, 1, 0, 0, 0, 0))
+        self.assertNotIn("검토 판정", text)
+        self.assertEqual(self.summary(100, 120)[0]["원 과제 · 기간"], (0, 0, 0, 0, 0, 1, 0))
+        self.assertEqual(self.summary(120, 130)[0]["원 과제 · 기간"], (0, 0, 0, 1, 0, 0, 0))
+        rows, text = self.summary(130, 150)
+        self.assertEqual(rows["원 과제 · 기간"], (0, 0, 1, 0, 0, 0, 0))
+        self.assertIn("공백 1/1", text)
+        self.assertNotIn("과거 거절 과제 재개", text)
+        for start, end, counts in [
+            (150, 160, "대기열 재등록 1/1 · 첫 시도 착수 0/0 · 원 과제 완료 0/0"),
+            (160, 200, "대기열 재등록 0/1 · 첫 시도 착수 1/1 · 원 과제 완료 0/0"),
+        ]:
+            rows, text = self.summary(start, end)
+            self.assertIn(counts, text)
+            self.assertEqual(rows["원 과제 · 기간"], (0, 0, 1, 0, 0, 0, 0))
+            self.assertNotIn("신규 공백", text)
+            self.assertNotIn("이번 기간 해결", text)
+
+        rows, text = self.summary(200, 201)
+        self.assertIn("대기열 재등록 0/1 · 첫 시도 착수 0/1 · 원 과제 완료 1/1", text)
+        self.assertIn("공백 0/1", text)
+        self.assertEqual(rows["모델 거절 시도"], (0, 1))
+        self.assertEqual(rows["과학적 음성 보고"], (1, 1))
+        self.assertEqual(rows["원 과제 · 기간"], (1, 0, 0, 0, 0, 0, 0))
+        self.assertIn("이전 기간 이월 1건 포함) · `old`(음성 보고 포함)", text)
+        self.assertNotIn("메인 해석", text)
+        rows, text = self.summary(201, 300)
+        self.assertEqual(rows["원 과제 · 기간"], (0,) * 7)
+        self.assertEqual(rows["원 과제 · 누적"], (1, 0, 0, 0, 0, 0, 0))
+        self.assertIn("원 과제 완료 0/1", text)
+
+    def test_same_second_delivery_supersedes_only_the_resumed_history(self):
+        for key in ("report", "candidate", "negative", "pending"):
+            self.job(key, {"negative": "negative", "pending": "reviewed"}.get(key, "done"))
+            self.attempt(key, 100, "refused", started=100)
+            self.reviewed_gap(key, 100, 100, 100)
+            if key != "pending":
+                self.requeue(key, 100)
+                self.attempt(key, 100, key, 2, started=100)
+        rows, text = self.summary(100, 101)
+        self.assertIn("공백 4/4", text)
+        self.assertIn("대기열 재등록 3/3 · 첫 시도 착수 3/3 · 원 과제 완료 3/3", text)
+        self.assertEqual(rows["모델 거절 시도"], (4, 4))
+        self.assertEqual(rows["과학적 음성 보고"], (1, 1))
+        self.assertEqual(rows["원 과제 · 기간"], (3, 0, 1, 0, 0, 0, 0))
+        self.assertIn("메인 해석 필요 · `pending`", text)
+
+    def test_follow_up_review_supersedes_unknown_without_erasing_the_original_gap(self):
+        self.db.execute("CREATE TABLE resumption_decisions(task PRIMARY KEY,decision,note,recorded_at)")
+        self.job("again", "reviewed")
+        self.attempt("again", 50, "refused")
+        self.reviewed_gap("again", 60, 70, 80)
+        self.requeue("again", 90)
+        self.attempt("again", 110, "unclassified", 2, started=100)
+        self.db.execute("INSERT INTO resumption_decisions VALUES('again','covered',?,120)", (PRIVATE,))
+
+        rows, text = self.summary(110, 120)
+        self.assertEqual(rows["원 과제 · 기간"], (0, 0, 0, 1, 0, 0, 0))
+        self.assertEqual(rows["미분류 종료 오류"], (1, 1))
+        self.assertIn("충족 0/0 · 공백 0/1", text)
+        rows, text = self.summary(120, 130)
+        self.assertEqual(rows["원 과제 · 기간"], (1, 0, 0, 0, 0, 0, 0))
+        self.assertIn("충족 1/1 · 공백 0/1", text)
+        self.assertIn("`again`(기존 근거로 충족)", text)
+        self.assertIn("원 과제 완료 0/0", text)
+
+        # A second review has explicit precedence even with no clock separation.
+        self.db.execute("UPDATE resumption_decisions SET decision='deferred', recorded_at=110")
+        rows, text = self.summary(80, 111)
+        self.assertEqual(rows["원 과제 · 기간"], (0, 0, 0, 0, 0, 0, 1))
+        self.assertIn("공백 1/1 · 유보 1/1", text)
+
+    def test_requeue_counts_exclude_retries_ordinary_deliveries_and_review_coverage(self):
+        self.db.executescript("""
+            CREATE TABLE attempt_recovery(ticket,action,ready_at);
+            CREATE TABLE review_decisions(task PRIMARY KEY,decision,note,recorded_at);
+        """)
+        for key, state in [("retry", "done"), ("active", "active"), ("waiting", "queued"),
+                           ("review", "reviewed"), ("normal", "negative")]:
+            self.job(key, state)
+            self.attempt(key, 50, "refused")
+            if key != "normal":
+                self.requeue(key, 90, prior=2 if key == "retry" else 1)
+        self.attempt("retry", 80, "timeout", 2)
+        failed = self.attempt("retry", 105, "failed", 3, started=100)
+        self.db.execute("INSERT INTO attempt_recovery VALUES(?,'retry_same',120)", (failed,))
+        self.attempt("retry", 210, "report", 4, started=120)
+        self.attempt("active", None, None, 2, started=110)
+        self.attempt("review", 110, "unclassified", 2)
+        self.db.execute("INSERT INTO review_decisions VALUES('review','covered',?,130)", (PRIVATE,))
+        self.attempt("normal", 140, "negative", 2)
+        rows, text = self.summary()
+        self.assertIn("대기열 재등록 0/4 · 첫 시도 착수 3/3 · 원 과제 완료 0/0", text)
+        self.assertEqual(rows["서비스 재시도 예약"], (1, 1))
+        self.assertEqual(rows["실행·산출물 실패"], (1, 2))
+        self.assertEqual(rows["과학적 음성 보고"], (1, 1))
+        self.assertEqual(rows["원 과제 · 누적"], (2, 0, 3, 0, 0, 0, 0))
+        self.assertIn("`review`(기존 근거로 충족)", text)
+        rows, text = self.summary(200, 300)
+        self.assertIn("대기열 재등록 0/4 · 첫 시도 착수 0/3 · 원 과제 완료 1/1", text)
+        self.assertEqual(rows["원 과제 · 기간"], (1, 0, 0, 0, 0, 0, 0))
+        self.assertIn("`retry`", text)
 
     def test_new_gaps_on_older_tasks_are_not_lost_or_repeated(self):
         self.db.execute("CREATE TABLE data_access_requests(ticket PRIMARY KEY,decision,decided_at)")

@@ -13,7 +13,8 @@ from importlib.resources import files
 from pathlib import Path
 
 from . import orders as model_orders
-from . import terminal
+from . import access, resume, terminal
+from .application import plan_application
 from .evidence import validate_candidate
 from .policy import (
     CONTEXT_FIELDS,
@@ -178,6 +179,8 @@ def initialize(root: Path, revision: str) -> dict:
     try:
         db.executescript(SCHEMA)
         with db:
+            if not db.execute("SELECT 1 FROM meta WHERE key='revision'").fetchone():
+                access.install(db)
             for key, value in {
                 "revision": revision,
                 "profile": digest(cfg),
@@ -331,7 +334,15 @@ class Queue:
                                   AND NOT EXISTS(SELECT 1 FROM attempts WHERE task=? AND ended IS NULL)""",
                               (task, task)).rowcount:
                 raise ValueError("expected a pending review")
-            db.execute("INSERT INTO review_decisions VALUES (?,?,?,?)", (task, decision, note, _now()))
+            if model_orders.resumption(db, task):
+                # Preserve the pre-resumption review verbatim if a new turn needs its own review.
+                db.execute("""CREATE TABLE IF NOT EXISTS resumption_decisions(
+                    task TEXT PRIMARY KEY REFERENCES refusal_resumptions(task), decision TEXT NOT NULL,
+                    note TEXT NOT NULL, recorded_at INTEGER NOT NULL
+                )""")
+                db.execute("INSERT INTO resumption_decisions VALUES (?,?,?,?)", (task, decision, note, _now()))
+            else:
+                db.execute("INSERT INTO review_decisions VALUES (?,?,?,?)", (task, decision, note, _now()))
             return {"id": task, "state": "reviewed", "decision": decision}
 
     def record_order(self, order: dict) -> dict:
@@ -374,6 +385,11 @@ class Queue:
         with self._transaction() as db:
             return model_orders.describe(db)
 
+    def resume_refusals(self, *, apply=False):
+        """Preview, or atomically queue the authorized historical fallback routes once."""
+        with self._transaction(write=apply) as db:
+            return resume.run(self, db, apply=apply, now=_now())
+
     def claim(self, count=1, job_id=None) -> list[dict]:
         """Claim individual tasks and legacy retries. New groups use claim_group."""
         if type(count) is not int or not 1 <= count <= LIMIT:
@@ -400,7 +416,8 @@ class Queue:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='data_access_requests'"
         ).fetchone():
             return {}
-        return {(r["task"], r["number"]): dict(r) for r in db.execute("""
+        scopes = dict(db.execute("SELECT request_id,scope FROM access_questions")) if access.enabled(db) else {}
+        return {(r["task"], r["number"]): dict(r, scope=scopes.get(r["request_id"])) for r in db.execute("""
             SELECT a.task,a.number,a.model,a.effort,r.request_id,r.dataset_id,r.decision,r.decided_at
             FROM data_access_requests r JOIN attempts a ON a.ticket=r.ticket
             WHERE a.outcome=? AND a.ended IS NOT NULL ORDER BY a.rowid""", (DATA_REQUEST,))}
@@ -616,6 +633,7 @@ class Queue:
             delayed = {key for key, actions in recovery.items()
                        if any(r["ready_at"] > now for r in actions.values())}
             resumes.update(repeats)
+            resumed_history = resume.plans(db)
             unavailable = active | restricted | delayed | (members.keys() - resumes)
             result, receipts = [], []
             for key, row in rows.items():
@@ -640,10 +658,12 @@ class Queue:
                     if job_id is not None:
                         raise ValueError("use claim-group --id with the original task ID")
                     continue
-                if key in resumes and spec["after"]:
+                if (key in resumes or key in resumed_history) and spec["after"]:
                     # A panel may have returned new opinions during the wait.
                     # Continue from the exact reports the paused worker received.
                     pinned = self._prior_reports(db, key, prior, spec["after"])
+                    if key in resumed_history and not resume.exact_inputs(spec, {r[0] for r in pinned}, members):
+                        raise ValueError(f"resumed task's input receipts changed: {key}")
                     if not pinned or any(
                         rows[source]["attempts"] != n or rows[source]["report_hash"] != expected_hash
                         for source, n, expected_hash in pinned
@@ -750,8 +770,7 @@ class Queue:
         if folder.exists() and any(folder.iterdir()):
             raise ValueError(f"refusing to overwrite nonempty {folder}")
         ticket = secrets.token_hex(16)
-        steps = model_orders.route_for(db, ledger, job, spec["role"], first_claim=number == 1)
-        step = model_orders.route_number(db, job, number)
+        step, steps = model_orders.dispatch_route(db, ledger, job, spec["role"], number, first_claim=number == 1)
         if steps is None:
             assignment = packet(spec, folder, step, files)
         else:
@@ -759,8 +778,11 @@ class Queue:
                 raise ValueError(f"no model step {step} for {job}")
             assignment = packet(spec, folder, 1, files)
             assignment["model"], assignment["reasoning_effort"] = steps[step - 1]
+        if access.enabled(db):
+            assignment["message"] += access.WORKER_GUIDE
         if step != number:
-            approved = [r["dataset_id"] for (key, _), r in requests.items()
+            approved = [({"dataset_id": r["dataset_id"], "scope": r["scope"]} if r["scope"] else r["dataset_id"])
+                        for (key, _), r in requests.items()
                         if key == job and r["decision"] == "granted"]
             if approved:
                 assignment["message"] += (
@@ -826,6 +848,13 @@ class Queue:
         with self._transaction() as db:
             row = self._active(db, ticket)
             prior = self._recoveries(db).get((row["task"], row["number"]), {})
+            has_handoffs = access.enabled(db)
+            question = access.pending_worker(db, ticket) if has_handoffs else None
+        if question:
+            if question["asked_at"] is None:
+                return dict(access.prompt(question, new=False), id=row["task"], state="active")
+            with self._transaction(write=True) as db:
+                return self._sync_worker_access(db, ticket, access.question(db, question["request_id"]))
         event = terminal.read_terminal(self.root, row["agent"]) if row["agent"] else terminal.Terminal("unknown")
         pending = {"id": row["task"], "state": "active"}
         repair = prior.get("send_input")
@@ -837,6 +866,17 @@ class Queue:
             if "submitted_at" not in repair and _now() - repair["ready_at"] >= 120:
                 return dict(pending, action="review", reason="check unconfirmed repair delivery")
             return dict(pending, action="wait_for_repair", sent="submitted_at" in repair)
+        if has_handoffs and event.kind != "refused":
+            try:
+                marker = access.marker(self.root, row)
+            except (ValueError, OSError, RecursionError):
+                return dict(pending, action="review", reason="check invalid access.json")
+            if marker:
+                if event.kind not in ("returned", "service"):
+                    return dict(pending, action="review", reason="verify access handoff and worker stop")
+                if marker["kind"] == "application":
+                    return dict(pending, action="check_application", **marker)
+                return self.request_data_access(ticket=ticket, **marker)
         if event.kind == "service":
             return self._recover(ticket, event, "retry_same")
         if event.kind == "refused":
@@ -975,39 +1015,176 @@ class Queue:
                 raise ValueError("worker state changed, use settle")
             return self._finish_failure(db, row, "invalid", "Correction could not be delivered")
 
+    def request_data_access(self, *, dataset_id, scope, kind, step=None, ticket=None):
+        with self._transaction(write=True) as db:
+            return self._register_access(db, dataset_id, scope, kind, step, ticket)
+
+    def _register_access(self, db, dataset_id, scope, kind, step, ticket):
+        if ticket is not None:
+            row = self._active(db, ticket)
+            if not row["agent"] or terminal.read_terminal(self.root, row["agent"]).kind not in ("returned", "service"):
+                raise ValueError("worker must report the human step and stop")
+            marker = access.marker(self.root, row)
+            if marker and ((marker["dataset_id"], marker["scope"]) != (dataset_id, scope)
+                           or marker["kind"] not in (kind, "application")):
+                raise ValueError("worker access scope changed")
+        question, new = access.register(db, dataset_id=dataset_id, scope=scope, kind=kind,
+                                        now=_now(), step=step, ticket=ticket)
+        result = access.prompt(question, new=new)
+        if ticket is not None:
+            result["id"] = row["task"]
+            if question["asked_at"] is not None:
+                return self._sync_worker_access(db, ticket, question)
+        return result
+
+    def application_plan(self, facts, *, dataset_id, scope, step=None, ticket=None):
+        """Evaluate independently checked facts. The coordinator owns external actions."""
+        dataset_id, scope = identity(dataset_id), identity(scope)
+        if (step is None) == (ticket is None):
+            raise ValueError("one main step or worker required")
+        if step is not None:
+            identity(step)
+        plan = plan_application(facts)
+        with self._transaction(write=True) as db:
+            access.require_enabled(db)
+            if ticket is not None:
+                row = self._active(db, ticket)
+                if not row["agent"] or terminal.read_terminal(self.root, row["agent"]).kind not in ("returned", "service"):
+                    raise ValueError("worker must stop before a handoff")
+                handoff = access.marker(self.root, row)
+                if not handoff or (handoff["dataset_id"], handoff["scope"], handoff["kind"]) != (
+                        dataset_id, scope, "application"):
+                    raise ValueError("application does not match worker handoff")
+            if facts["receipt"] != "not_submitted":
+                receipt = access.reserve_application(db, dataset_id, scope, facts["procedure"], _now(), facts["receipt"])
+                if plan["action"] == "check_status":
+                    return receipt
+            if plan["action"] == "human_required":
+                return self._register_access(db, dataset_id, scope, plan["kind"], step, ticket)
+            if plan["action"] == "submit_application":
+                if db.execute("""SELECT 1 FROM access_questions
+                        WHERE dataset_id=? AND scope=? AND (decision IS NULL OR decision='denied')""",
+                        (dataset_id, scope)).fetchone():
+                    raise ValueError("an unresolved or denied human step prevents submission")
+                plan = access.reserve_application(db, dataset_id, scope, facts["procedure"], _now())
+            return plan
+
+    def application_receipt(self, submission_id, receipt):
+        if receipt not in ("received", "not_submitted"):
+            raise ValueError("verify the receipt first")
+        with self._transaction(write=True) as db:
+            access.require_enabled(db)
+            if not db.execute("""UPDATE application_submissions SET receipt=?, checked_at=?
+                    WHERE submission_id=? AND receipt IS NULL""", (receipt, _now(), identity(submission_id))).rowcount:
+                raise ValueError("unknown or settled submission")
+            return {"receipt": receipt}
+
+    def access_prompt(self, key, vm_tab=None, unavailable=False):
+        with self._transaction(write=True) as db:
+            return access.prepare(db, key, vm_tab, unavailable)
+
+    def access_asked(self, key):
+        """Preserve delivery even if a stopped worker's log becomes unavailable."""
+        with self._transaction(write=True) as db:
+            q = access.question(db, key)
+            if access.needs_vm(q):
+                raise ValueError("record the VM handoff or its unavailability first")
+            if q["decision"] is not None:
+                raise ValueError("access question already closed")
+            if q["asked_at"] is None:
+                db.execute("UPDATE access_questions SET asked_at=? WHERE request_id=?", (_now(), key))
+        with self._transaction(write=True) as db:
+            q = access.question(db, key)
+            tickets = list(db.execute("""SELECT ticket FROM access_workers JOIN attempts USING(ticket)
+                WHERE request_id=? AND ended IS NULL""", (key,)))
+            for (ticket,) in tickets:
+                self._sync_worker_access(db, ticket, q)
+            return access.prompt(q)
+
+    def _sync_worker_access(self, db, ticket, q):
+        row = self._active(db, ticket)
+        if terminal.read_terminal(self.root, row["agent"]).kind not in ("returned", "service", "aborted"):
+            return dict(access.describe(q), id=row["task"], state="active", action="check_access_worker")
+        # The user's response may have arrived during an outage of the terminal log.
+        decision = q["decision"]
+        result = self._pause_for_access(db, ticket, q["dataset_id"], q["request_id"], confirmed=q)
+        action = {None: "wait_for_access", "granted": "resume_worker", "denied": "stop"}[decision]
+        return dict(access.describe(q), **result, action=action)
+
+    def resume_main_access(self, key, step):
+        with self._transaction(write=True) as db:
+            q = access.question(db, key)
+            if q["decision"] != "granted":
+                raise ValueError("access not verified")
+            if not db.execute("""UPDATE access_main_steps SET resumed_at=? WHERE request_id=?
+                    AND step=? AND resumed_at IS NULL""", (_now(), key, identity(step))).rowcount:
+                raise ValueError("unknown or resumed main step")
+            return dict(access.describe(q), task=step, action="resume_main")
+
     def await_data_access(self, ticket: str, *, dataset_id: str, request_id: str):
-        """Pause only while a specific data access question is pending with the user."""
+        """Compatibility for tickets with an already delivered native question."""
         dataset_id, request_id = identity(dataset_id), identity(request_id)
         with self._transaction(write=True) as db:
-            row = self._active(db, ticket)
-            if row["agent"] and terminal.read_terminal(self.root, row["agent"]).kind not in {"returned", "aborted"}:
-                raise ValueError("confirm the worker stopped before requesting access")
-            db.execute("""CREATE TABLE IF NOT EXISTS data_access_requests(
-                ticket TEXT PRIMARY KEY NOT NULL REFERENCES attempts(ticket),
-                dataset_id TEXT NOT NULL, request_id TEXT NOT NULL,
-                decision TEXT CHECK(decision IN ('granted','denied')), decided_at INTEGER
-            )""")
-            if db.execute("""SELECT 1 FROM data_access_requests WHERE request_id=?
-                    AND (dataset_id<>? OR decision IS NOT NULL)""", (request_id, dataset_id)).fetchone():
-                raise ValueError("request ID already resolved or assigned to different data")
-            db.execute("INSERT INTO data_access_requests(ticket,dataset_id,request_id) VALUES(?,?,?)",
-                       (ticket, dataset_id, request_id))
-            return self._close_attempt(db, row, DATA_REQUEST, dataset_id, "blocked")
+            if access.enabled(db) and (access.pending_worker(db, ticket)
+                    or access.marker(self.root, self._active(db, ticket))
+                    or db.execute("SELECT 1 FROM access_questions WHERE request_id=?", (request_id,)).fetchone()):
+                raise ValueError("use access-asked for a registered question")
+            return self._pause_for_access(db, ticket, dataset_id, request_id)
 
-    def resolve_data_access(self, request_id: str, dataset_id: str, decision: str):
+    def _pause_for_access(self, db, ticket, dataset_id, request_id, *, confirmed=None):
+        row = self._active(db, ticket)
+        if confirmed is None and row["agent"]:
+            if terminal.read_terminal(self.root, row["agent"]).kind not in {"returned", "aborted"}:
+                raise ValueError("confirm the worker stopped before requesting access")
+        db.execute("""CREATE TABLE IF NOT EXISTS data_access_requests(
+            ticket TEXT PRIMARY KEY NOT NULL REFERENCES attempts(ticket),
+            dataset_id TEXT NOT NULL, request_id TEXT NOT NULL,
+            decision TEXT CHECK(decision IN ('granted','denied')), decided_at INTEGER
+        )""")
+        if confirmed is None and db.execute("""SELECT 1 FROM data_access_requests WHERE request_id=?
+                AND (dataset_id<>? OR decision IS NOT NULL)""", (request_id, dataset_id)).fetchone():
+            raise ValueError("request ID already resolved or assigned to different data")
+        decision = confirmed["decision"] if confirmed else None
+        db.execute("""INSERT INTO data_access_requests(ticket,dataset_id,request_id,decision,decided_at)
+                      VALUES(?,?,?,?,?)""", (ticket, dataset_id, request_id, decision,
+                                            confirmed["decided_at"] if decision else None))
+        state = {None: "blocked", "granted": "queued", "denied": "failed"}[decision]
+        return self._close_attempt(db, row, DATA_REQUEST, dataset_id, state)
+
+    def resolve_data_access(self, request_id: str, dataset_id: str, decision: str, *, verified=False):
         """Atomically resume only the tickets waiting on this exact user request."""
         request_id, dataset_id = identity(request_id), identity(dataset_id)
-        if decision not in ("granted", "denied"):
-            raise ValueError("expected granted or denied")
+        if decision not in ("granted", "denied", "later"):
+            raise ValueError("expected granted, denied or later")
         with self._transaction(write=True) as db:
+            q = None
+            if access.enabled(db):
+                q = db.execute("SELECT * FROM access_questions WHERE request_id=?", (request_id,)).fetchone()
             matches = [r for r in self._access_requests(db).values()
                        if r["request_id"] == request_id and r["dataset_id"] == dataset_id]
-            if not matches:
+            if (q is None and not matches) or (q and q["dataset_id"] != dataset_id):
                 raise ValueError("no matching data access request")
-            if all(r["decision"] == decision for r in matches):
+            if q and q["asked_at"] is None:
+                raise ValueError("send and acknowledge the question first")
+            previous = {r["decision"] for r in matches}
+            if q:
+                previous.add(q["decision"])
+            if previous == {decision}:
                 return {"decision": decision, "changed": []}
-            if any(r["decision"] is not None for r in matches):
+            if previous != {None}:
                 raise ValueError("data access request already resolved")
+            if decision == "later":
+                return {"decision": "later", "changed": [], "state": "blocked"}
+            result = {"decision": decision, "changed": [r["task"] for r in matches]}
+            now = _now()
+            if q:
+                if decision == "granted" and verified is not True:
+                    raise ValueError("verify actual access and permitted use before resuming")
+                db.execute("UPDATE access_questions SET decision=?, decided_at=? WHERE request_id=?",
+                           (decision, now, request_id))
+                if decision == "granted":
+                    result["main_steps"] = [r[0] for r in db.execute(
+                        "SELECT step FROM access_main_steps WHERE request_id=? ORDER BY rowid", (request_id,))]
             state = "queued" if decision == "granted" else "failed"
             for request in matches:
                 updated = db.execute("""UPDATE tasks SET state=?
@@ -1015,10 +1192,11 @@ class Queue:
                     (state, request["task"], request["number"]))
                 if updated.rowcount != 1:
                     raise ValueError("stale data access request")
-            db.execute("""UPDATE data_access_requests SET decision=?,decided_at=?
-                WHERE request_id=? AND dataset_id=? AND decision IS NULL""",
-                (decision, _now(), request_id, dataset_id))
-            return {"decision": decision, "changed": [r["task"] for r in matches]}
+            if matches:
+                db.execute("""UPDATE data_access_requests SET decision=?,decided_at=?
+                    WHERE request_id=? AND dataset_id=? AND decision IS NULL""",
+                    (decision, now, request_id, dataset_id))
+            return result
 
     @staticmethod
     def _close_attempt(db, row, cause, detail, state):
@@ -1205,11 +1383,30 @@ class Queue:
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_decisions'").fetchone():
                 for row in db.execute("SELECT * FROM review_decisions"):
                     by_id[row["task"]]["review_decision"] = dict(row)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='resumption_decisions'").fetchone():
+                for row in db.execute("SELECT * FROM resumption_decisions"):
+                    by_id[row["task"]]["resumption_decision"] = dict(row)
+            access_info = {}
+            main_waits = []
+            if access.enabled(db):
+                actions, main_waits, resumes, applications = access.pending(db)
+                access_info = {"access_actions": actions, "pending_main_resumes": resumes,
+                               "pending_application_receipts": applications}
+            recovery_info = {}
+            scheduled = resume.plans(db)
+            if scheduled:
+                for task, plan in scheduled.items():
+                    by_id[task]["refusal_resumption"] = plan
+                recovery_info["pending_refusal_resumptions"] = [
+                    key for key in scheduled if by_id[key]["state"] == "queued"
+                ]
             last = db.execute("SELECT value FROM meta WHERE key='last_report'").fetchone()
             return {
+                **access_info,
+                **recovery_info,
                 "revision": _meta(db, "revision"),
                 "counts": dict(Counter(j["state"] for j in jobs)),
-                "pending_data_access": [
+                "pending_data_access": main_waits + [
                     {"task": j["id"], "dataset_id": j[DATA_REQUEST]["dataset_id"],
                      "request_id": j[DATA_REQUEST]["request_id"]}
                     for j in jobs if DATA_REQUEST in j
@@ -1255,6 +1452,25 @@ class Queue:
         for job in snapshot["jobs"]:
             track = TRACK_LABELS.get(job["track"], "탐색")
             lines.append(f"- {job['id']} ({job['state']}) [{track}] {job['summary'] or ''}")
+        if snapshot.get("pending_application_receipts"):
+            lines.extend(["", "## 접수 확인이 필요한 신청", ""])
+            for item in snapshot["pending_application_receipts"]:
+                lines.append(f"- {item['dataset_id']} · {item['scope']} · {item['submission_id']}")
+        actions = snapshot.get("access_actions", [])
+        to_send = [item for item in actions if item["action"] != "check_access_worker"]
+        to_settle = [item for item in actions if item["action"] == "check_access_worker"]
+        if to_send:
+            lines.extend(["", "## 전송 확인이 필요한 사용자 질문", ""])
+            for item in to_send:
+                lines.append(f"- {item['dataset_id']} · {item['request_id']} · {item['kind']} · {item['action']}")
+        if to_settle:
+            lines.extend(["", "## 질문 전송 후 작업자 종료 확인 필요", ""])
+            for item in to_settle:
+                lines.append(f"- {item['task']} · {item['dataset_id']} · {item['request_id']}")
+        if snapshot.get("pending_main_resumes"):
+            lines.extend(["", "## 접근 확인 후 재개할 메인 조사", ""])
+            for item in snapshot["pending_main_resumes"]:
+                lines.append(f"- {item['task']} · {item['dataset_id']} · {item['request_id']}")
         if snapshot["pending_data_access"]:
             lines.extend(["", "## 사용자 데이터 접근 확인 대기", ""])
             for pending in snapshot["pending_data_access"]:

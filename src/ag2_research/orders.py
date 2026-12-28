@@ -217,11 +217,31 @@ def route_number(db, task: str, number: int) -> int:
     return number - pauses - repeats
 
 
+def resumption(db, task):
+    """The one historical transition owns a frozen suffix, not a new global order."""
+    if not db.execute("""SELECT 1 FROM sqlite_master WHERE type='table'
+                         AND name='refusal_resumptions'""").fetchone():
+        return None
+    return db.execute("""SELECT prior_ticket,prior_number,step_offset,steps
+                         FROM refusal_resumptions WHERE task=?""", (task,)).fetchone()
+
+
+def dispatch_route(db, ledger, task: str, role: str, number: int, *, first_claim=False):
+    step = route_number(db, task, number)
+    plan = resumption(db, task) if number > 1 else None
+    if plan and number > plan[1]:
+        return step - plan[2], json.loads(plan[3])
+    return step, route_for(db, ledger, task, role, first_claim=first_claim)
+
+
 def can_retry(db, role: str, attempt: sqlite3.Row, *, ledger=None) -> bool:
     if ledger is None:
         ledger = load(db)
-    steps = route_for(db, ledger, attempt["task"], role)
-    number = route_number(db, attempt["task"], attempt["number"])
+    plan = resumption(db, attempt["task"])
+    if plan and attempt["number"] <= plan[1]:
+        return (attempt["ticket"] == plan[0] and attempt["number"] == plan[1]
+                and route_number(db, attempt["task"], attempt["number"]) == plan[2])
+    number, steps = dispatch_route(db, ledger, attempt["task"], role, attempt["number"])
     model, effort = attempt["model"], attempt["effort"]
     if steps is None:
         return has_next(role, number, model, effort)

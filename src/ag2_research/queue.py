@@ -780,6 +780,8 @@ class Queue:
             assignment["model"], assignment["reasoning_effort"] = steps[step - 1]
         if access.enabled(db):
             assignment["message"] += access.WORKER_GUIDE
+            if access.vm_checks_enabled(db):
+                assignment["message"] += access.VM_GUIDE
         if step != number:
             approved = [({"dataset_id": r["dataset_id"], "scope": r["scope"]} if r["scope"] else r["dataset_id"])
                         for (key, _), r in requests.items()
@@ -850,7 +852,20 @@ class Queue:
             prior = self._recoveries(db).get((row["task"], row["number"]), {})
             has_handoffs = access.enabled(db)
             question = access.pending_worker(db, ticket) if has_handoffs else None
-        if question:
+        if question and access.via_vm(question):
+            with self._transaction(write=True) as db:
+                row = self._active(db, ticket)
+                current = access.pending_worker(db, ticket)
+                if not current or current["request_id"] != question["request_id"]:
+                    return dict(id=row["task"], state="active", action="review", reason="handoff changed, settle again")
+                result = self._check_vm_worker(db, row, current)
+                if result:
+                    self._reserve_vm_workers(db, current["request_id"], [result])
+                    return result
+        elif question:
+            if question["asked_at"] is None and question["decision"] == "denied":
+                with self._transaction(write=True) as db:
+                    return self._denied_vm_worker(db, self._active(db, ticket))
             if question["asked_at"] is None:
                 return dict(access.prompt(question, new=False), id=row["task"], state="active")
             with self._transaction(write=True) as db:
@@ -876,7 +891,12 @@ class Queue:
                     return dict(pending, action="review", reason="verify access handoff and worker stop")
                 if marker["kind"] == "application":
                     return dict(pending, action="check_application", **marker)
-                return self.request_data_access(ticket=ticket, **marker)
+                with self._transaction(write=True) as db:
+                    if (marker["kind"] == "captcha" and access.vm_checks_enabled(db)
+                            and access.repeated_vm_step(db, ticket, marker["dataset_id"], marker["scope"])):
+                        return dict(pending, action="review",
+                                    reason="check repeated CAPTCHA marker and delivery of the verified VM material")
+                    return self._register_access(db, step=None, ticket=ticket, **marker)
         if event.kind == "service":
             return self._recover(ticket, event, "retry_same")
         if event.kind == "refused":
@@ -927,11 +947,21 @@ class Queue:
             result.update(action="fallback" if retry else "stop", outcome=cause)
         return result
 
+    def _blocked_tasks(self, db):
+        states = self._dependency_states(
+            db, db.execute("SELECT id,state,attempts FROM tasks"),
+            db.execute("SELECT task,number,outcome,detail,ended FROM attempts"),
+            self._access_requests(db),
+        )
+        return self._dependency_blocks(db, states, self._memberships(db))
+
     def _recover(self, ticket, event, action, issue="Check the required report and JSON fields."):
         """Reserve a single recovery per model step, even across restarts or concurrent checks."""
         with self._transaction(write=True) as db:
             row = self._active(db, ticket)
             job = row["task"]
+            if access.pending_worker(db, ticket):
+                return dict(id=job, state="active", action="review", reason="access handoff already in progress")
             db.execute("""CREATE TABLE IF NOT EXISTS attempt_recovery(
                 ticket TEXT NOT NULL REFERENCES attempts(ticket),
                 action TEXT NOT NULL CHECK(action IN ('retry_same','send_input','defer_fallback')),
@@ -957,12 +987,7 @@ class Queue:
                                (ticket, "defer_fallback", event.turn_id, ready, event.code))
                     result["retry_at"] = ready
                 return result
-            states = self._dependency_states(
-                db, db.execute("SELECT id,state,attempts FROM tasks"),
-                db.execute("SELECT task,number,outcome,detail,ended FROM attempts"),
-                self._access_requests(db),
-            )
-            if job in self._dependency_blocks(db, states, self._memberships(db)):
+            if job in self._blocked_tasks(db):
                 return {"id": job, "state": "active", "action": "review", "interrupt_required": True}
             db.execute("INSERT INTO attempt_recovery VALUES(?,?,?,?,?)",
                        (ticket, action, event.turn_id, ready, event.code))
@@ -1019,19 +1044,61 @@ class Queue:
         with self._transaction(write=True) as db:
             return self._register_access(db, dataset_id, scope, kind, step, ticket)
 
-    def _register_access(self, db, dataset_id, scope, kind, step, ticket):
+    def _stopped_access_worker(self, db, ticket, dataset_id, scope, kind):
+        row = self._active(db, ticket)
+        event = terminal.read_terminal(self.root, row["agent"]) if row["agent"] else None
+        if not event or event.kind not in ("returned", "service"):
+            raise ValueError("worker must report the human step and stop")
+        if self._repair_pending(db, row, event):
+            raise ValueError("settle the existing worker correction first")
+        marker = access.marker(self.root, row)
+        if marker and ((marker["dataset_id"], marker["scope"]) != (dataset_id, scope)
+                       or marker["kind"] not in (kind, "application")):
+            raise ValueError("worker access scope changed")
+        return row, event, marker
+
+    def _repair_pending(self, db, row, event):
+        repair = self._recoveries(db).get((row["task"], row["number"]), {}).get("send_input")
+        return bool(repair and repair["turn_id"] == event.turn_id)
+
+    def _denied_vm_worker(self, db, row):
+        event = terminal.read_terminal(self.root, row["agent"])
+        if event.kind in ("returned", "service", "aborted"):
+            result = self._close_attempt(db, row, "unclassified", "Access denied for this scope", "review")
+            return dict(result, action="review")
+        return dict(id=row["task"], state="active", action="review", interrupt_required=True)
+
+    def _register_access(self, db, dataset_id, scope, kind, step, ticket, *, application=False):
+        vm_checks = kind == "captcha" and access.vm_checks_enabled(db)
         if ticket is not None:
-            row = self._active(db, ticket)
-            if not row["agent"] or terminal.read_terminal(self.root, row["agent"]).kind not in ("returned", "service"):
-                raise ValueError("worker must report the human step and stop")
-            marker = access.marker(self.root, row)
-            if marker and ((marker["dataset_id"], marker["scope"]) != (dataset_id, scope)
-                           or marker["kind"] not in (kind, "application")):
-                raise ValueError("worker access scope changed")
+            row, event, marker = self._stopped_access_worker(db, ticket, dataset_id, scope, kind)
+            prior = access.pending_worker(db, ticket)
+            if prior and (prior["dataset_id"], prior["scope"], prior["kind"]) != (dataset_id, scope, kind):
+                raise ValueError("worker already has an access handoff")
+            if vm_checks and db.execute("""SELECT 1 FROM vm_worker_turns WHERE ticket=?
+                    AND turn_id=? AND handoff='application'""", (ticket, event.turn_id)).fetchone():
+                application = True
+            if application and (not marker or marker["kind"] != "application"):
+                raise ValueError("application handoff changed")
+        if vm_checks and db.execute("""SELECT 1 FROM access_questions WHERE dataset_id=? AND scope=?
+                AND decision='denied'""", (dataset_id, scope)).fetchone():
+            if ticket is not None:
+                return self._denied_vm_worker(db, row)
+            raise ValueError("access denied for this scope")
         question, new = access.register(db, dataset_id=dataset_id, scope=scope, kind=kind,
                                         now=_now(), step=step, ticket=ticket)
-        result = access.prompt(question, new=new)
+        result = access.prompt(question, new=new, vm_checks=vm_checks)
         if ticket is not None:
+            if vm_checks:
+                handoff = marker["kind"] if marker else "direct"
+                key = question["request_id"]
+                pinned = access.vm_turn(db, ticket, key)
+                if prior is None and not pinned:
+                    # Only a new attachment establishes the worker's identity and handoff.
+                    db.execute("""INSERT INTO vm_worker_turns(ticket,request_id,turn_id,handoff)
+                                  VALUES(?,?,?,?)""", (ticket, key, event.turn_id, handoff))
+                elif not pinned or (pinned["turn_id"], pinned["handoff"]) != (event.turn_id, handoff):
+                    raise ValueError("verify the original handoff before continuing")
             result["id"] = row["task"]
             if question["asked_at"] is not None:
                 return self._sync_worker_access(db, ticket, question)
@@ -1060,7 +1127,7 @@ class Queue:
                 if plan["action"] == "check_status":
                     return receipt
             if plan["action"] == "human_required":
-                return self._register_access(db, dataset_id, scope, plan["kind"], step, ticket)
+                return self._register_access(db, dataset_id, scope, plan["kind"], step, ticket, application=True)
             if plan["action"] == "submit_application":
                 if db.execute("""SELECT 1 FROM access_questions
                         WHERE dataset_id=? AND scope=? AND (decision IS NULL OR decision='denied')""",
@@ -1079,9 +1146,120 @@ class Queue:
                 raise ValueError("unknown or settled submission")
             return {"receipt": receipt}
 
-    def access_prompt(self, key, vm_tab=None, unavailable=False):
+    def access_prompt(self, key, vm_tab=None, unavailable=False, confirmed_unsent=False):
         with self._transaction(write=True) as db:
-            return access.prepare(db, key, vm_tab, unavailable)
+            return access.prepare(db, key, vm_tab, unavailable, confirmed_unsent)
+
+    def verify_vm_access(self, key, *, dataset_id, scope, vm_tab, verified=False):
+        """Continue in place. A usable page consumes neither a model step nor a repair."""
+        with self._transaction(write=True) as db:
+            q = access.verify_vm(db, key, dataset_id=dataset_id, scope=scope, vm_tab=vm_tab,
+                                 verified=verified, now=_now())
+            steps = [r[0] for r in db.execute(
+                "SELECT step FROM access_main_steps WHERE request_id=? ORDER BY rowid", (key,))]
+            tickets = list(db.execute("""SELECT ticket FROM access_workers JOIN attempts USING(ticket)
+                                         WHERE request_id=? AND ended IS NULL""", (key,)))
+            workers = []
+            for (ticket,) in tickets:
+                row = self._active(db, ticket)
+                result = self._check_vm_worker(db, row, q)
+                # A newer turn must go through normal settlement, never another send.
+                workers.append(result or dict(id=row["task"], ticket=ticket, action="settle_worker"))
+            self._reserve_vm_workers(db, key, workers)
+            return dict(access.describe(q), action="continue_in_vm", main_steps=steps, workers=workers)
+
+    def _reserve_vm_workers(self, db, key, workers):
+        """Check the full dependency graph after all changed handoffs have been isolated."""
+        ready = [w for w in workers if w["action"] in ("resume_vm_worker", "check_application")]
+        if not ready:
+            return
+        blocks = self._blocked_tasks(db)
+        for worker in ready:
+            ticket = worker["ticket"]
+            if worker["id"] in blocks:
+                row = self._active(db, ticket)
+                reason = "VM continuation stopped by a dependency restriction"
+                result = self._close_attempt(db, row, "unclassified", reason, "review")
+                worker.clear()
+                worker.update(result, ticket=ticket, action="review", reason=reason)
+            elif worker["action"] == "resume_vm_worker":
+                db.execute("UPDATE vm_worker_turns SET reserved_at=? WHERE ticket=? AND request_id=?",
+                           (_now(), ticket, key))
+
+    def _check_vm_worker(self, db, row, q):
+        """Verify the original turn and handoff under the queue lock."""
+        ticket, key = row["ticket"], q["request_id"]
+        info = dict(access.describe(q), id=row["task"], ticket=ticket, state="active")
+        pinned = access.vm_turn(db, ticket, key)
+        event = terminal.read_terminal(self.root, row["agent"])
+
+        def detach():
+            db.execute("DELETE FROM access_workers WHERE ticket=? AND request_id=?", (ticket, key))
+
+        def review(reason):
+            # A stopped worker with missing evidence must not retain a slot forever.
+            result = self._close_attempt(db, row, "unclassified", reason, "review")
+            return dict(result, ticket=ticket, action="review", reason=reason)
+
+        if not event.turn_id:
+            return dict(info, action="check_vm_worker", reason="worker log unavailable")
+        if pinned and pinned["turn_id"] != event.turn_id:
+            detach()
+            return None
+        if event.kind not in ("returned", "service"):
+            if event.kind == "running":
+                return dict(info, action="wait")
+            detach()
+            return None
+        if not pinned:
+            # A pre-upgrade question has no original turn proof. Never invent it on verification.
+            return review("no original CAPTCHA turn receipt")
+        if pinned["reserved_at"] is not None:
+            return dict(info, action="check_vm_worker", sent=pinned["submission"] is not None)
+        if self._repair_pending(db, row, event):
+            detach()
+            return dict(info, action="wait_for_repair")
+        if access.conflicting_step(db, q):
+            return review("another pending or denied step prevents VM continuation")
+        if not access.matches_handoff(self.root, row, q, pinned):
+            return review("worker handoff changed after registration")
+        if pinned["handoff"] == "application":
+            detach()
+            return dict(info, action="check_application", kind="application")
+        message = (
+            f"Continue the original assignment in the same folder from {q['dataset_id']} ({q['scope']}). "
+            "Remove the obsolete access.json if present. Use only the permitted public material "
+            "supplied by the coordinator for this step. Do not retry the challenged web tool, "
+            "control the VM or assume any new permission. Report any remaining gap."
+        )
+        return dict(info, action="resume_vm_worker",
+                    send_input=dict(target=row["agent"], interrupt=False, message=message))
+
+    def vm_delivery(self, key, ticket, *, submission=None, undeliverable=False):
+        """Record the send receipt or release the slot after confirmed non-delivery."""
+        if (submission is None) != undeliverable:
+            raise ValueError("supply either a submission or confirmed non-delivery")
+        with self._transaction(write=True) as db:
+            q = access.question(db, key)
+            pinned = access.vm_turn(db, ticket, key) if access.via_vm(q) else None
+            if not pinned or pinned["reserved_at"] is None or pinned["undeliverable_at"] is not None:
+                raise ValueError("no matching VM continuation")
+            if submission is not None:
+                submission = identity(submission)
+                if pinned["submission"] not in (None, submission):
+                    raise ValueError("VM continuation already submitted")
+                db.execute("UPDATE vm_worker_turns SET submission=? WHERE ticket=? AND request_id=?",
+                           (submission, ticket, key))
+                return dict(request_id=key, ticket=ticket, sent=True)
+            row = self._active(db, ticket)
+            latest = terminal.read_terminal(self.root, row["agent"])
+            if (pinned["submission"] is not None or latest.kind not in ("returned", "service")
+                    or latest.turn_id != pinned["turn_id"]):
+                raise ValueError("VM continuation submitted or worker state changed, use settle")
+            db.execute("UPDATE vm_worker_turns SET undeliverable_at=? WHERE ticket=? AND request_id=?",
+                       (_now(), ticket, key))
+            result = self._close_attempt(db, row, "unclassified", "VM continuation not delivered", "review")
+            return dict(result, action="review")
 
     def access_asked(self, key):
         """Preserve delivery even if a stopped worker's log becomes unavailable."""
@@ -1097,14 +1275,25 @@ class Queue:
             q = access.question(db, key)
             tickets = list(db.execute("""SELECT ticket FROM access_workers JOIN attempts USING(ticket)
                 WHERE request_id=? AND ended IS NULL""", (key,)))
-            for (ticket,) in tickets:
-                self._sync_worker_access(db, ticket, q)
-            return access.prompt(q)
+            workers = [self._sync_worker_access(db, ticket, q) for (ticket,) in tickets]
+            result = access.prompt(q)
+            if workers:
+                result["workers"] = workers
+            return result
 
     def _sync_worker_access(self, db, ticket, q):
         row = self._active(db, ticket)
-        if terminal.read_terminal(self.root, row["agent"]).kind not in ("returned", "service", "aborted"):
+        event = terminal.read_terminal(self.root, row["agent"])
+        pinned = access.vm_turn(db, ticket, q["request_id"]) if access.vm_checks_enabled(db) else None
+        if pinned and event.turn_id and pinned["turn_id"] != event.turn_id:
+            db.execute("DELETE FROM access_workers WHERE ticket=? AND request_id=?", (ticket, q["request_id"]))
+            return dict(access.describe(q), id=row["task"], ticket=ticket, state="active", action="settle_worker")
+        if event.kind not in ("returned", "service", "aborted"):
             return dict(access.describe(q), id=row["task"], state="active", action="check_access_worker")
+        if pinned and not access.matches_handoff(self.root, row, q, pinned):
+            reason = "worker handoff changed before question acknowledgement"
+            result = self._close_attempt(db, row, "unclassified", reason, "review")
+            return dict(result, ticket=ticket, action="review", reason=reason)
         # The user's response may have arrived during an outage of the terminal log.
         decision = q["decision"]
         result = self._pause_for_access(db, ticket, q["dataset_id"], q["request_id"], confirmed=q)
@@ -1114,7 +1303,7 @@ class Queue:
     def resume_main_access(self, key, step):
         with self._transaction(write=True) as db:
             q = access.question(db, key)
-            if q["decision"] != "granted":
+            if q["decision"] != "granted" or (access.via_vm(q) and access.conflicting_step(db, q)):
                 raise ValueError("access not verified")
             if not db.execute("""UPDATE access_main_steps SET resumed_at=? WHERE request_id=?
                     AND step=? AND resumed_at IS NULL""", (_now(), key, identity(step))).rowcount:
@@ -1182,6 +1371,17 @@ class Queue:
                     raise ValueError("verify actual access and permitted use before resuming")
                 db.execute("UPDATE access_questions SET decision=?, decided_at=? WHERE request_id=?",
                            (decision, now, request_id))
+                if decision == "denied" and access.vm_checks_enabled(db):
+                    # An unprepared browser check for the same denied scope needs no second question.
+                    waiting = db.execute("""SELECT request_id FROM access_questions WHERE dataset_id=?
+                        AND scope=? AND kind='captcha' AND vm_tab IS NULL AND asked_at IS NULL
+                        AND decision IS NULL""", (dataset_id, q["scope"])).fetchone()
+                    if waiting:
+                        db.execute("UPDATE access_questions SET decision='denied',decided_at=? WHERE request_id=?",
+                                   (now, waiting[0]))
+                        result["workers"] = [self._denied_vm_worker(db, self._active(db, ticket))
+                            for (ticket,) in db.execute("""SELECT ticket FROM access_workers
+                                JOIN attempts USING(ticket) WHERE request_id=? AND ended IS NULL""", (waiting[0],))]
                 if decision == "granted":
                     result["main_steps"] = [r[0] for r in db.execute(
                         "SELECT step FROM access_main_steps WHERE request_id=? ORDER BY rowid", (request_id,))]
@@ -1457,8 +1657,14 @@ class Queue:
             for item in snapshot["pending_application_receipts"]:
                 lines.append(f"- {item['dataset_id']} · {item['scope']} · {item['submission_id']}")
         actions = snapshot.get("access_actions", [])
-        to_send = [item for item in actions if item["action"] != "check_access_worker"]
+        vm_checks = [item for item in actions if item["action"] in ("check_vm_captcha", "check_vm_worker")]
+        to_send = [item for item in actions
+                   if item["action"] in ("prepare_vm", "request_user_input_async", "check_access_question")]
         to_settle = [item for item in actions if item["action"] == "check_access_worker"]
+        if vm_checks:
+            lines.extend(["", "## VM 접근 또는 작업자 재개 확인 필요", ""])
+            for item in vm_checks:
+                lines.append(f"- {item['dataset_id']} · {item['request_id']} · {item['action']}")
         if to_send:
             lines.extend(["", "## 전송 확인이 필요한 사용자 질문", ""])
             for item in to_send:

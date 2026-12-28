@@ -62,17 +62,286 @@ class AccessQuestionTests(unittest.TestCase):
         self.fixture.end(item)
         return item
 
+    @staticmethod
+    def vm_ready(ask, dataset=DATA, scope="tables", tab="tab-1"):
+        return ("verify-vm-access", ask, "--dataset-id", dataset, "--scope", scope,
+                "--vm-tab", tab, "--verified")
+
+    def test_vm_opens_exact_page_without_a_question_or_an_access_wait(self):
+        first = self.request("catalog")
+        ask = first["request_id"]
+        self.assertEqual(first["action"], "check_vm_captcha")
+        self.assertNotIn("request_user_input_async", first)
+        self.assertEqual(self.request("backup")["request_id"], ask)
+        self.assertEqual(self.cli("status")["access_actions"], [first])
+        self.assertEqual(self.cli("access-prompt", ask), first)
+        report = Path(self.cli("report", "--now")["path"]).read_text()
+        self.assertIn("VM 접근 또는 작업자 재개 확인 필요", report)
+        self.assertNotIn("전송 확인이 필요한 사용자 질문", report)
+        self.rejected("access-asked", ask)
+        self.rejected(*self.vm_ready(ask)[:-1])
+        self.rejected(*self.vm_ready(ask, dataset="other"))
+        self.rejected(*self.vm_ready(ask, scope="other"))
+        self.rejected(*self.vm_ready(ask, tab="https://invalid"))
+        self.unsent(ask)
+        ready = self.cli(*self.vm_ready(ask))
+        self.assertEqual(ready["action"], "continue_in_vm")
+        self.assertCountEqual(ready["main_steps"], ["catalog", "backup"])
+        self.assertFalse(ready["workers"])
+        self.unsent()
+        self.resumes(ask, "catalog", "backup")
+        with self.fixture.q._transaction() as db:
+            row = db.execute("SELECT asked_at,vm_tab FROM access_questions WHERE request_id=?", (ask,)).fetchone()
+            self.assertEqual(tuple(row), (None, "tab-1"))
+        self.rejected(*self.vm_ready(ask))
+        self.rejected("access-prompt", ask)
+        self.rejected("access-asked", ask)
+        self.rejected("resolve-data-access", ask, "granted", "--dataset-id", DATA, "--verified")
+        self.cli("resume-main-access", ask, "--step", "catalog")
+        self.resumes(ask, "backup")
+
+    def test_vm_handoff_continues_same_worker_and_preserves_repair(self):
+        item = self.fixture.new("lookup")
+        marker = Path(item["directory"]) / "access.json"
+        marker.write_text(json.dumps(ACCESS))
+        log = self.fixture.end(item)
+        ticket = item["ticket"]
+        ask = self.cli("settle", ticket)["request_id"]
+        self.assertEqual(self.request("main")["request_id"], ask)
+        self.assertEqual(self.cli("settle", ticket)["action"], "check_access_question")
+        result = self.cli(*self.vm_ready(ask))
+        handoff, = result["workers"]
+        self.assertEqual((handoff["action"], handoff["ticket"]), ("resume_vm_worker", ticket))
+        self.assertEqual(handoff["send_input"]["target"], log.stem)
+        self.assertFalse(handoff["send_input"]["interrupt"])
+        self.assertNotIn("tab-1", handoff["send_input"]["message"])
+        self.assertIn("access.json", handoff["send_input"]["message"])
+        self.resumes(ask, "main")
+        status = self.cli("status")
+        self.assertEqual(status["counts"], {"active": 1})
+        self.assertFalse(status["pending_data_access"])
+        self.assertFalse(status["access_waits"])
+        self.assertEqual(status["access_actions"][0]["action"], "check_vm_worker")
+        self.assertFalse(self.cli("claim"))
+        temporary = log.rename(log.parent / "offline")
+        self.assertEqual(self.cli("settle", ticket)["action"], "check_vm_worker")
+        temporary.rename(log)
+        repeat = self.cli("settle", ticket)
+        self.assertEqual(repeat["action"], "check_vm_worker")
+        self.assertNotIn("send_input", repeat)
+        marker.unlink()
+        self.fixture.turn(log, turn_id="continued")
+        self.assertEqual(self.cli("settle", ticket)["action"], "send_input")
+        self.fixture.files(item)
+        self.fixture.turn(log, turn_id="repaired")
+        self.assertEqual(self.cli("settle", ticket)["action"], "completed")
+        self.unsent()
+        self.assertEqual(self.cli("status")["jobs"][0]["attempts"], 1)
+
+    def test_only_the_unsent_browser_check_can_continue_without_the_user(self):
+        for kind in ("login", "email", "mfa", "signature", "consent", "institution", "decision"):
+            req = self.request(kind, scope=kind, kind=kind)
+            self.assertIn(req["action"], ("prepare_vm", "request_user_input_async"))
+            self.rejected(*self.vm_ready(req["request_id"], scope=kind))
+        for scope, args in (("present", ("--vm-tab", "waiting")), ("offline", ("--vm-unavailable",))):
+            ask = self.request(scope, scope=scope)["request_id"]
+            self.prompt(ask, *args)
+            self.rejected(*self.vm_ready(ask, scope=scope))
+            self.cli("access-asked", ask)
+            self.rejected(*self.vm_ready(ask, scope=scope))
+            self.assertEqual(self.cli("access-prompt", ask)["action"], "wait_for_access")
+        self.assertEqual(len(self.cli("status")["pending_data_access"]), 2)
+
+    def test_vm_check_cannot_override_other_steps_or_denied_scope(self):
+        login = self.request("identity", kind="login")["request_id"]
+        ask = self.request("page")["request_id"]
+        worker = self.worker("dependent", **ACCESS)
+        self.assertEqual(self.cli("settle", worker["ticket"])["request_id"], ask)
+        self.rejected(*self.vm_ready(ask))
+        self.deliver(login)
+        self.cli("resolve-data-access", login, "denied", "--dataset-id", DATA)
+        self.rejected(*self.vm_ready(ask))
+        self.rejected("access-prompt", ask, "--vm-tab", "tab")
+        self.resumes(ask)
+        self.unsent()
+        self.assertEqual(self.cli("status")["pending_review"], ["dependent"])
+
+    def test_stale_worker_turn_isolated_from_shared_confirmation(self):
+        ask = self.request("catalog")["request_id"]
+        item = self.fixture.new("worker")
+        (Path(item["directory"]) / "access.json").write_text(json.dumps(ACCESS))
+        log = self.fixture.end(item)
+        self.cli("settle", item["ticket"])
+        other = self.worker("healthy", **ACCESS)
+        self.cli("settle", other["ticket"])
+        self.fixture.turn(log, turn_id="changed")
+        result = self.cli(*self.vm_ready(ask))
+        self.assertCountEqual([(w["id"], w["action"]) for w in result["workers"]],
+                              [("worker", "settle_worker"), ("healthy", "resume_vm_worker")])
+        self.resumes(ask, "catalog")
+        self.assertEqual(self.cli("status")["access_actions"][0]["task"], "healthy")
+        (Path(item["directory"]) / "access.json").unlink()
+        self.fixture.files(item)
+        self.assertEqual(self.cli("settle", item["ticket"])["action"], "completed")
+
+    def test_replayed_marker_cannot_loop_through_vm_continuations(self):
+        item = self.fixture.new("worker")
+        (Path(item["directory"]) / "access.json").write_text(json.dumps(ACCESS))
+        log = self.fixture.end(item)
+        ask = self.cli("settle", item["ticket"])["request_id"]
+        self.cli(*self.vm_ready(ask))
+        self.fixture.turn(log, turn_id="continued")
+        for _ in range(2):
+            self.assertEqual(self.cli("settle", item["ticket"])["action"], "review")
+        self.unsent()
+        # A real challenge observed in the VM can still be handed off to the user.
+        current = self.cli("request-data-access", "--ticket", item["ticket"], "--dataset-id", DATA,
+                           "--scope", "tables", "--kind", "captcha")["request_id"]
+        self.assertNotEqual(current, ask)
+        self.prompt(current, "--vm-tab", "tab-1")
+        self.cli("access-asked", current)
+        self.assertEqual(self.cli("status")["counts"], {"blocked": 1})
+
+    def test_upgrade_preserves_unasked_and_delivered_questions(self):
+        from ag2_research.upgrade import upgrade
+
+        with self.fixture.q._transaction(write=True) as db:
+            db.execute("DROP TABLE vm_worker_turns")
+        item = self.fixture.new("early")
+        (Path(item["directory"]) / "access.json").write_text(json.dumps(ACCESS))
+        log = self.fixture.end(item)
+        first = self.cli("settle", item["ticket"])
+        self.assertEqual(first["action"], "prepare_vm")
+        ask = first["request_id"]
+        self.rejected(*self.vm_ready(ask))
+        waiting = self.request("waiting", scope="other")["request_id"]
+        self.deliver(waiting)
+        prior = (self.fixture.root / "AGENTS.md").read_bytes()
+        for expected in (True, False):
+            result = upgrade(self.fixture.root, "f" * 40, "e" * 40, prior, live=True)
+            self.assertEqual(result["changed"], expected)
+        self.assertEqual(self.cli("access-prompt", ask)["action"], "check_vm_captcha")
+        self.assertEqual(self.cli("access-prompt", waiting)["action"], "wait_for_access")
+        self.rejected(*self.vm_ready(waiting, scope="other"))
+        self.fixture.turn(log, turn_id="post-upgrade")
+        worker, = self.cli(*self.vm_ready(ask))["workers"]
+        self.assertEqual((worker["ticket"], worker["action"]), (item["ticket"], "review"))
+        self.assertNotIn("send_input", worker)
+        pending, = self.cli("status")["pending_data_access"]
+        self.assertEqual(pending["request_id"], waiting)
+
+    def test_vm_form_availability_requires_rechecking_the_application(self):
+        from test_ag2_application import routine
+
+        item = self.worker("applicant", **dict(ACCESS, kind="application"))
+        path = self.fixture.root / "config" / "form.json"
+        path.write_text(json.dumps(routine(human="captcha")))
+        plan = ("plan-application", "config/form.json", "--ticket", item["ticket"],
+                "--dataset-id", DATA, "--scope", "tables")
+        ask = self.cli(*plan)["request_id"]
+        worker, = self.cli(*self.vm_ready(ask))["workers"]
+        self.assertEqual(worker["action"], "check_application")
+        self.assertNotIn("send_input", worker)
+        self.assertFalse(self.cli("status")["pending_application_receipts"])
+        path.write_text(json.dumps(routine(human="login")))
+        login = self.cli(*plan)
+        self.assertEqual(login["action"], "prepare_vm")
+        self.assertNotEqual(login["request_id"], ask)
+        self.unsent(login["request_id"])
+
+    def test_parallel_vm_confirmation_returns_only_one_delivery_per_worker(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from ag2_research.queue import Queue
+
+        items = [self.worker(key, **ACCESS) for key in ("primary", "other")]
+        ids = [self.cli("settle", item["ticket"])["request_id"] for item in items]
+        self.assertEqual(ids[0], ids[1])
+
+        def confirm(_):
+            try:
+                return Queue(self.fixture.root).verify_vm_access(
+                    ids[0], dataset_id=DATA, scope="tables", vm_tab="sample", verified=True)
+            except ValueError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            ready, = [r for r in pool.map(confirm, range(2)) if r]
+        self.assertCountEqual([r["ticket"] for r in ready["workers"]], [i["ticket"] for i in items])
+        self.assertEqual(self.cli("status")["counts"], {"active": 2})
+
+    def test_vm_submission_receipt_protects_acknowledged_delivery(self):
+        item = self.worker("sent", **ACCESS)
+        ticket = item["ticket"]
+        ask = self.cli("settle", ticket)["request_id"]
+        self.rejected("vm-resume-sent", ask, ticket, "submission1")
+        self.cli(*self.vm_ready(ask))
+        for _ in range(2):
+            self.assertTrue(self.cli("vm-resume-sent", ask, ticket, "submission1")["sent"])
+        self.rejected("vm-resume-sent", ask, ticket, "submission2")
+        self.rejected("vm-resume-undeliverable", ask, ticket)
+        progress = self.cli("settle", ticket)
+        self.assertTrue(progress["sent"])
+        self.assertNotIn("send_input", progress)
+
+    def test_confirmed_undeliverable_vm_resume_releases_only_its_slot(self):
+        worker = self.worker("unsent", **ACCESS)
+        other = self.worker("other", **ACCESS)
+        ticket = worker["ticket"]
+        ask = self.cli("settle", ticket)["request_id"]
+        self.cli("settle", other["ticket"])
+        self.cli(*self.vm_ready(ask))
+        failed = ("vm-resume-undeliverable", ask, ticket)
+        self.assertEqual(self.cli(*failed)["state"], "review")
+        self.rejected(*failed)
+        self.rejected("vm-resume-sent", ask, ticket, "late")
+        status = self.cli("status")
+        self.assertEqual(status["counts"], {"active": 1, "review": 1})
+        self.assertEqual(status["pending_review"], ["unsent"])
+        self.assertEqual(status["access_actions"][0]["task"], "other")
+        self.assertFalse(status["pending_data_access"])
+        self.assertFalse(self.cli("claim"))
+
+    def test_changed_turn_prevents_non_delivery_and_allows_settlement(self):
+        item = self.fixture.new("worker")
+        ticket = item["ticket"]
+        marker = Path(item["directory"]) / "access.json"
+        marker.write_text(json.dumps(ACCESS))
+        log = self.fixture.end(item)
+        ask = self.cli("settle", ticket)["request_id"]
+        self.cli(*self.vm_ready(ask))
+        marker.unlink()
+        self.fixture.files(item)
+        self.fixture.turn(log, turn_id="continued")
+        self.rejected("vm-resume-undeliverable", ask, ticket)
+        self.assertEqual(self.cli("settle", ticket)["action"], "completed")
+
+    def test_missing_worker_log_during_vm_check_does_not_block_other_steps(self):
+        item = self.fixture.new("worker")
+        (Path(item["directory"]) / "access.json").write_text(json.dumps(ACCESS))
+        log = self.fixture.end(item)
+        ask = self.cli("settle", item["ticket"])["request_id"]
+        self.request("main")
+        temporary = log.rename(log.parent / "offline")
+        confirmed = self.cli(*self.vm_ready(ask))
+        self.assertEqual(confirmed["workers"][0]["action"], "check_vm_worker")
+        self.resumes(ask, "main")
+        temporary.rename(log)
+        self.assertEqual(self.cli("settle", item["ticket"])["action"], "resume_vm_worker")
+        self.assertNotIn("send_input", self.cli("settle", item["ticket"]))
+
     def test_interrupted_prompt_and_verified_main_continuation(self):
         request = self.request("optional")
         ask = request["request_id"]
-        self.assertEqual(request["action"], "prepare_vm")
+        self.assertEqual(request["action"], "check_vm_captcha")
         self.unsent(ask)
         args = self.prompt(ask, "--vm-tab", "tab-7")
         self.assertIn("tab-7", json.dumps(args))
         # Preparing native arguments does not confirm submission.
         self.rejected("resolve-data-access", ask, "granted", "--dataset-id", DATA, "--verified")
         self.unsent(ask)
-        self.prompt(ask, "--vm-tab", "tab-7")
+        self.assertEqual(self.cli("status")["access_actions"][0]["action"], "check_access_question")
+        self.assertEqual(self.cli("access-prompt", ask, "--vm-tab", "tab-7")["action"], "check_access_question")
+        self.assertEqual(self.prompt(ask, "--confirmed-unsent"), args)
         self.cli("access-asked", ask)
         status = self.cli("status")
         self.assertEqual(status["access_actions"], [])
@@ -125,7 +394,7 @@ class AccessQuestionTests(unittest.TestCase):
         worker = self.worker("waiting", **ACCESS)
         peer = self.fixture.new("independent")
         result = self.cli("settle", worker["ticket"])
-        self.assertEqual(result["action"], "prepare_vm")
+        self.assertEqual(result["action"], "check_vm_captcha")
         ask = result["request_id"]
         self.assertEqual(self.request("collect")["request_id"], ask)
         self.unsent(ask)
@@ -261,7 +530,7 @@ class AccessQuestionTests(unittest.TestCase):
         upgrade(root, "f" * 40, "e" * 40, (root / "AGENTS.md").read_bytes(), live=True)
         self.unsent()
         self.assertIn("access.json", self.fixture.new("new")["spawn"]["message"])
-        self.assertEqual(self.request("new-step")["action"], "prepare_vm")
+        self.assertEqual(self.request("new-step")["action"], "check_vm_captcha")
 
     def test_worker_captcha_precedes_transport_retry_and_scope_survives_grant(self):
         item = self.fixture.new()
@@ -271,7 +540,7 @@ class AccessQuestionTests(unittest.TestCase):
         ticket = item["ticket"]
         self.rejected("await-data-access", ticket, "--dataset-id", DATA, "--request-id", "legacy")
         req = self.cli("settle", ticket)
-        self.assertEqual(req["action"], "prepare_vm")
+        self.assertEqual(req["action"], "check_vm_captcha")
         self.assertFalse(self.cli("claim"))
         self.deliver(req["request_id"])
         self.cli("resolve-data-access", req["request_id"], "granted", "--dataset-id", DATA, "--verified")
@@ -329,6 +598,6 @@ class AccessQuestionTests(unittest.TestCase):
             group = list(pool.map(ask, range(4)))
             forms = list(pool.map(apply, range(4)))
         self.assertEqual(len({r["request_id"] for r in group}), 1)
-        self.assertEqual(sum(r["action"] == "prepare_vm" for r in group), 1)
+        self.assertEqual(sum(r["action"] == "check_vm_captcha" for r in group), 1)
         self.assertEqual(len({r["submission_id"] for r in forms}), 1)
         self.assertEqual(sum(r["action"] == "submit_application" for r in forms), 1)

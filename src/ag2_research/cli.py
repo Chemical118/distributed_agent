@@ -99,9 +99,24 @@ def configure(parser):
     receipt.add_argument("receipt", choices=("received", "not_submitted"))
     prompt = commands.add_parser("access-prompt", help="retrieve a pending question for native delivery")
     prompt.add_argument("request_id")
+    prompt.add_argument("--confirmed-unsent", action="store_true",
+                        help="native history confirms the previously prepared question was never sent")
     handoff = prompt.add_mutually_exclusive_group()
-    handoff.add_argument("--vm-tab", help="public local tab label only")
+    handoff.add_argument("--vm-tab", help="tab where human action is still required, public local label only")
     handoff.add_argument("--vm-unavailable", action="store_true")
+    ready = commands.add_parser("verify-vm-access", help="continue an unasked CAPTCHA step usable in the VM")
+    ready.add_argument("request_id")
+    ready.add_argument("--dataset-id", required=True)
+    ready.add_argument("--scope", required=True)
+    ready.add_argument("--vm-tab", required=True, help="public local tab label only")
+    ready.add_argument("--verified", action="store_true", required=True,
+                       help="the exact step is usable without human action and its use is permitted")
+    delivered = commands.add_parser("vm-resume-sent", help="acknowledge native VM continuation delivery")
+    failed = commands.add_parser("vm-resume-undeliverable", help="settle confirmed non-delivery for review")
+    for receipt in (delivered, failed):
+        receipt.add_argument("request_id")
+        receipt.add_argument("ticket")
+    delivered.add_argument("submission")
     asked = commands.add_parser("access-asked", help="acknowledge a delivered native user question")
     asked.add_argument("request_id")
     resume = commands.add_parser("resume-main-access", help="acknowledge resumption of a direct main step")
@@ -204,7 +219,15 @@ def _dispatch(args):
     if op == "application-receipt":
         return queue.application_receipt(args.submission_id, args.receipt)
     if op == "access-prompt":
-        return queue.access_prompt(args.request_id, vm_tab=args.vm_tab, unavailable=args.vm_unavailable)
+        return queue.access_prompt(args.request_id, vm_tab=args.vm_tab, unavailable=args.vm_unavailable,
+                                   confirmed_unsent=args.confirmed_unsent)
+    if op == "vm-resume-sent":
+        return queue.vm_delivery(args.request_id, args.ticket, submission=args.submission)
+    if op == "vm-resume-undeliverable":
+        return queue.vm_delivery(args.request_id, args.ticket, undeliverable=True)
+    if op == "verify-vm-access":
+        return queue.verify_vm_access(args.request_id, dataset_id=args.dataset_id, scope=args.scope,
+                                      vm_tab=args.vm_tab, verified=args.verified)
     if op == "access-asked":
         return queue.access_asked(args.request_id)
     if op == "resume-main-access":

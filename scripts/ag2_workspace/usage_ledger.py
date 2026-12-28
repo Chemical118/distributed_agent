@@ -15,19 +15,27 @@ failed_attempts and failed_cost_tokens. Costs include every metered step of
 each bound attempt, while an unmetered failure contributes one attempt and zero
 known tokens.
 
+For distributed tasks, use task_groups.source for each task_groups.task.
+For older parallel-opus-X or parallel-fable-X tasks, require a matching
+queue entry X with the same role and original brief. A peer ID longer than
+96 characters uses the SHA-256 of X after the prefix. Ignore the top-level
+id and JSON formatting when comparing briefs.
+Keep the member task, attempt, thread and metered model for cost accounting.
+An ungrouped task uses its own ID as topic. A sync without jobs retains topics.
+
 Times are UTC epoch milliseconds. KST windows start at local midnight/noon
 (inclusive) and end 12 hours later (exclusive). For example, bind :start to
 '2026-01-01 12:00:00' for the second half of that local day.
 
     SELECT session, kind, role, topic, sum(requests), sum(cost_tokens)
-    FROM usage_12h WHERE kst_start=:start GROUP BY session, kind, role, topic;
+    FROM usage_12h WHERE kst_start=:start GROUP BY session, kind, role, topic
 
     SELECT model, status, sum(requests), sum(failed), sum(retries)
     FROM usage_proxy_12h WHERE session=:session AND kst_start=:start
-    GROUP BY model, status;
+    GROUP BY model, status
 
     SELECT task, role, attempts, failed_attempts, retries, cost_tokens
-    FROM usage_task_cost WHERE session=:session ORDER BY cost_tokens DESC;
+    FROM usage_task_cost WHERE session=:session ORDER BY cost_tokens DESC
 
 For an arbitrary 12-hour interval, query usage_events with
 ts_ms >= :since AND ts_ms < :since + 43200000. For repeated briefs use
@@ -38,11 +46,16 @@ For ag_toy, the main is always main. A direction panel takes precedence over
 brief keywords. Require an identical nonempty prompt hash under the same parent,
 three distinct models within five minutes of the first start, including Fable
 and Astra at max effort. All three, including Opus when present, are direction.
-Outside a panel the Korean observation-review template with 검산 indicates
-verification, Opus with 정독 indicates reading and Sonnet with 문헌 조사 indicates
-survey. Otherwise use an explicit role or a single unambiguous assignment in the
-opening 400 characters. Multiple possible topics or roles remain unknown.
-Labels are recalculated on every sync, including for already metered threads.
+Outside a panel, explicit roles and verification assignments take precedence
+over paper cues. Keep the Opus 정독 and Sonnet 문헌 조사 templates. Look for
+other assignments in the opening 400 characters. Conflicting roles or topics
+remain unknown.
+
+For otherwise unassigned ag_toy children, look for read_ranges plus 논문,
+문헌, 초록, Abstract or Discussion anywhere in the brief. Opus xhigh and
+its Astra high fallback count as reading. Sonnet xhigh and its Astra medium
+fallback count as survey. Recalculate labels on every sync with the brief,
+including for already metered threads.
 
 Input includes cache hits. Write tokens are a diagnostic, reasoning is part of
 output. cost_tokens = max(0, input_tokens - read_tokens) + output_tokens.
@@ -142,6 +155,13 @@ _ROLES = {"survey", "inventory", "reading", "analysis", "hypothesis", "synthesis
           "challenge", "verification", "methods", "direction", "review", "literature",
           "worker", "explorer", "researcher", "reviewer", "verifier",
           "data_discovery", "data_integration", "empirical_analysis", "modeling", "benchmark"}
+_ROLE_DECLARATION = re.compile(r"\b(?:your role is |(?:role|역할)\s*[:=]\s*)([a-z_]+)\b")
+_PAPER_TOOL = re.compile(r"(?<![a-z0-9_])read_ranges(?![a-z0-9_])", re.I)
+_PAPER_CUE = re.compile(r"논문|문헌|초록|(?<![a-z0-9_])(?:abstract|discussion)(?![a-z0-9_])", re.I)
+_PAPER_ROLES = {
+    ("opus", "xhigh"): "reading", ("astra", "high"): "reading",
+    ("sonnet", "xhigh"): "survey", ("astra", "medium"): "survey",
+}
 _ROLE_HINTS = {
     "verification": r"\b(?:result verification|independent verification|independently verify|verifier)\b",
     "direction": r"\b(?:direction review|plan review|research direction reviewer)\b",
@@ -188,26 +208,39 @@ def _family(model):
     return "astra" if re.fullmatch(r"(?:gpt-[0-9.]+-)?astra", name) else name
 
 
-def _role(prompt, agent_role, model):
-    # A model may handle multiple roles. Only accept an explicit assignment
-    # or an unambiguous description in the opening portion of the brief.
+def _role(prompt, agent_role, model, effort=None, *, persistent=True):
     compact = "".join(prompt.split())
     family = _family(model)
+    opening = prompt[:400].lower()
+    declared = _ROLE_DECLARATION.findall(opening)
+    if persistent:
+        roles = set(declared) & _ROLES
+        if roles:
+            return roles.pop() if len(roles) == 1 else "unknown"
     if "관찰연구에대한독립검토입니다" in compact and "검산" in compact:
         return "verification"
+    hits = {name for name, pattern in _ROLE_HINTS.items() if re.search(pattern, opening)}
+    korean = "".join(opening.split())
+    hits.update(name for name, pattern in _KOREAN_HINTS.items() if re.search(pattern, korean))
+    if persistent:
+        # A paper can be supporting material for a different assignment.
+        if hits and hits.isdisjoint({"reading", "survey"}):
+            return hits.pop() if len(hits) == 1 else "unknown"
+        if agent_role in _ROLES:
+            return agent_role
+        if hits & {"verification", "direction"} or ("정독" in compact and "문헌조사" in compact):
+            return "unknown"
     if family == "opus" and "정독" in compact:
         return "reading"
     if family == "sonnet" and "문헌조사" in compact:
         return "survey"
-    opening = prompt[:400].lower()
-    match = re.search(r"\b(?:your role is |(?:role|역할)\s*[:=]\s*)([a-z_]+)\b", opening)
-    if match and match[1] in _ROLES:
-        return match[1]
-    hits = {name for name, pattern in _ROLE_HINTS.items() if re.search(pattern, opening)}
-    korean = "".join(opening.split())
-    hits.update(name for name, pattern in _KOREAN_HINTS.items() if re.search(pattern, korean))
+    # Keep the distributed fallback order when no job role is available.
+    if not persistent and declared and declared[0] in _ROLES:
+        return declared[0]
     if len(hits) == 1:
         return hits.pop()
+    if persistent and not hits and _PAPER_TOOL.search(prompt) and _PAPER_CUE.search(prompt):
+        return _PAPER_ROLES.get((family, effort), "unknown")
     return agent_role if agent_role in _ROLES else "unknown"
 
 
@@ -269,6 +302,82 @@ def _threads(state, root):
     """, (root,))
 
 
+def _valid_task_id(value):
+    return bool(_label(value) and _ID.fullmatch(value))
+
+
+def _legacy_pairs(jobs_db, grouped):
+    # Reproduce the queue's historical peer_id convention without a dispatch
+    # dependency. Generate IDs from originals so long names remain recoverable.
+    prefixes = ("parallel-opus-", "parallel-fable-")
+    tasks = {task for task, in jobs_db.execute("SELECT id FROM tasks") if _valid_task_id(task)}
+    pending = {task for task in tasks if task.startswith(prefixes) and task not in grouped}
+    if not pending:
+        return []
+    candidates = []
+    for source in tasks:
+        if source.startswith(prefixes):
+            continue
+        for prefix in prefixes:
+            member = prefix + source
+            if len(member) > 96:
+                member = prefix + sha256(source.encode("ascii")).hexdigest()
+            if member in pending:
+                candidates.append((member, source))
+    return candidates
+
+
+def group_sources(jobs_db):
+    """Return member to source IDs from a jobs connection or read-only path.
+
+    Explicit groups take precedence. Omit ambiguous or invalid mappings.
+    Compare legacy briefs inside SQLite so only IDs and roles leave the queue.
+    """
+    if isinstance(jobs_db, (str, os.PathLike)):
+        with _read_only(jobs_db) as jobs:
+            return group_sources(jobs)
+
+    sources = {}
+    if {"task", "source"} <= _columns(jobs_db, "task_groups"):
+        sources.update(jobs_db.execute("SELECT task, source FROM task_groups"))
+
+    candidates = _legacy_pairs(jobs_db, sources) if {"id", "spec"} <= _columns(jobs_db, "tasks") else []
+    if candidates:
+        # Compare JSON paths, types and values in both directions. Key order
+        # and whitespace may differ. Array order and nested IDs must match.
+        pairs = jobs_db.execute("""
+            WITH pairs AS (
+                SELECT m.id AS member, s.id AS source,
+                       CASE WHEN json_valid(m.spec) THEN json_remove(m.spec,'$.id') END AS brief,
+                       CASE WHEN json_valid(s.spec) THEN json_remove(s.spec,'$.id') END AS original
+                FROM json_each(?) p
+                JOIN tasks m ON m.id=json_extract(p.value,'$[0]')
+                JOIN tasks s ON s.id=json_extract(p.value,'$[1]')
+            )
+            SELECT member, source, json_extract(brief,'$.role') FROM pairs
+            WHERE EXISTS (
+                SELECT 1 FROM json_each(brief)
+                WHERE key IN ('question','brief','inputs') AND trim(value) NOT IN ('','[]','{}')
+            ) AND NOT EXISTS (
+                SELECT 1 FROM (
+                    SELECT fullkey,type,atom,1 AS delta FROM json_tree(brief)
+                    UNION ALL
+                    SELECT fullkey,type,atom,-1 AS delta FROM json_tree(original)
+                ) GROUP BY fullkey,type,atom HAVING sum(delta) <> 0
+            )
+        """, (json.dumps(candidates),))
+        matches = defaultdict(set)
+        for member, source, role in pairs:
+            if role in _ROLES:
+                matches[member].add(source)
+        # A literal 64-character source can also be a long source's digest.
+        for member, originals in matches.items():
+            if len(originals) == 1:
+                sources[member] = originals.pop()
+    return {member: source for member, source in sources.items()
+            if _valid_task_id(member) and _valid_task_id(source)}
+
+
 def _job_query(jobs):
     # Fetch only the assignment fields. Never fetch tickets, details or the
     # question/report from the jobs database.
@@ -289,7 +398,7 @@ def _assignment(jobs, query, child):
     if len(rows) != 1:
         return None
     task, attempt, outcome, role, track = rows[0]
-    if not _label(task) or not _ID.fullmatch(task):
+    if not _valid_task_id(task):
         return None
     return (task, _number(attempt), outcome if outcome in _OUTCOMES else None,
             role if role in _ROLES else None,
@@ -305,7 +414,7 @@ def _describe(session, root, row, jobs, query, old):
     prompt = message if isinstance(message, str) else ""
     prompt_hash = sha256(prompt.encode()).hexdigest() if prompt.strip() else None
     kind = "main" if tid == root else "child"
-    role = "main" if tid == root else _role(prompt, agent_role, model)
+    role = "main" if tid == root else _role(prompt, agent_role, model, effort, persistent=session == "ag_toy")
     topic = "unknown"
     task = attempt = outcome = track = None
     if kind == "child" and session == "ag_toy":
@@ -319,7 +428,7 @@ def _describe(session, root, row, jobs, query, old):
             role, topic = job_role or role, task
     if old and jobs is None and old.task:
         task, attempt, outcome, role, track = old.task, old.attempt, old.outcome, old.role, old.track
-        topic = task
+        topic = old.topic
     if old and prompt_hash is None:
         prompt_hash = old.prompt_hash
         if session == "ag_toy":
@@ -630,6 +739,13 @@ def sync(db, *, session, thread, state_path, usage_path, jobs_path=None):
                     created = current[tid].created_ms or 0
                     earliest = created if earliest is None else min(earliest, created)
                 paths[tid] = path
+            if jobs is not None:
+                sources = group_sources(jobs)
+                # Group after binding so retained attempts use the same topic
+                # as their retries, even if state no longer lists the thread.
+                for tid, meta in current.items():
+                    if meta.task:
+                        current[tid] = meta._replace(topic=sources.get(meta.task, meta.task))
         if thread not in paths:
             raise ValueError("parent thread missing from state database")
         if session == "ag_toy":

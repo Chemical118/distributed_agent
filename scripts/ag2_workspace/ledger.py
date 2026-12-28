@@ -16,6 +16,8 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import activity_ledger
+import reader_metrics
 import research_ledger
 import usage_ledger
 
@@ -85,7 +87,7 @@ def resolve_parent(home, session, previous):
 
 def record(db, base, doc):
     """Evidence receipt. Only explicit decisions count, never task or file counts."""
-    if (not isinstance(doc, dict) or doc.keys() != _FIELDS
+    if (not isinstance(doc, dict) or doc.keys() - {"activities"} != _FIELDS
             or any(not isinstance(doc[k], str) for k in ("id","topic","at","locator","sha256"))
             or any(not ID.fullmatch(doc[k]) for k in ("id", "topic"))
             or doc["data_type"] not in TYPES
@@ -94,6 +96,7 @@ def record(db, base, doc):
             or any(type(doc[k]) is not bool for k in ("ag2_comparison", "human", "independent", "trained", "late_error"))
             or type(doc["source_count"]) is not int or not 0 <= doc["source_count"] < 1000000):
         raise ValueError("invalid decision metadata")
+    activity_ledger.validate_activities(doc)
     stamp = datetime.fromisoformat(doc["at"])
     if stamp.utcoffset() != timedelta(hours=9) or stamp > datetime.now(KST):
         raise ValueError("expected a past or present decision in KST")
@@ -121,6 +124,7 @@ def record(db, base, doc):
         raise ValueError("same decision evidence already recorded for this topic")
     if existing is not None and tuple(existing) != row:
         raise ValueError("reused decision ID")
+    activity_ledger.record(db, doc, existing=existing is not None)
     db.execute("INSERT OR IGNORE INTO decisions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
 
 
@@ -134,7 +138,7 @@ def report(db, session, end, snapshots, usage):
     data = counts("""SELECT e.kind, e.role, e.model, e.effort, count(*),
         sum(input_tokens), sum(read_tokens), sum(write_tokens), sum(output_tokens),
         sum(cost_tokens) FROM usage_events e WHERE e.session=? AND ts_ms>=? AND ts_ms<?
-        GROUP BY 1,2,3,4 ORDER BY 10 DESC""", period)
+        GROUP BY 1,2,3,4 ORDER BY 10 DESC,1,2,3,4""", period)
     proxy = counts("""SELECT count(*), sum(failed), sum(retries), sum(1-metered),
         sum(CASE WHEN failed THEN cost_tokens ELSE 0 END), sum(cost_tokens)
         FROM usage_proxy WHERE session=? AND ts_ms>=? AND ts_ms<?""", period)[0]
@@ -148,42 +152,66 @@ def report(db, session, end, snapshots, usage):
     untyped = sum(t[-1] for t in data if t[1] == "unknown")
     verified = sum(t[-1] for t in data if t[1] == "verification")
     decisions = counts("""SELECT count(*),sum(validation='verified'),
-        count(DISTINCT CASE WHEN validation='verified' AND human AND comparison AND sources>0 AND evidence IN ('observational','mixed') THEN topic END),
+        count(DISTINCT CASE WHEN validation='verified' AND human AND comparison AND sources>0 AND evidence IN ('observational','mixed') THEN original_id END),
         sum(independent),sum(fitted),sum(sources>1),sum(late_error),sum(result IN ('negative','stop','hold'))
-        FROM decisions WHERE decided>=? AND decided<?""", (since,end))[0]
+        FROM activity_decisions WHERE decided>=? AND decided<?""", (since,end))[0]
     outcomes = [n or 0 for n in decisions]
-    sources = counts("""SELECT count(*),sum(availability='available'),
+    sources = counts("""SELECT count(*),sum(lower(availability) IN ('available','true')),sum(lower(availability)='public'),
         sum(dataset_id IN (SELECT dataset_id FROM research_dataset_links WHERE relation='evidence')),
         sum(overlap='unknown') FROM research_datasets WHERE session=?""", (session,))[0]
-    nsrc, available, used, missing = [n or 0 for n in sources]
+    nsrc, available, published, used, missing = [n or 0 for n in sources]
     materials = counts("""SELECT coalesce(t.data_type,'unknown'),coalesce(t.track,'unknown'),
         count(DISTINCT e.thread), sum(e.cost_tokens) FROM usage_events e
         LEFT JOIN research_topics t ON e.session=t.session AND t.topic_id=e.topic
-        WHERE e.session=? AND ts_ms>=? AND ts_ms<? GROUP BY 1,2 ORDER BY 4 DESC""", period)
+        WHERE e.session=? AND ts_ms>=? AND ts_ms<? GROUP BY 1,2 ORDER BY 4 DESC,1,2""", period)
     costs = counts("""SELECT topic,sum(cost_tokens) FROM usage_events WHERE session=? AND ts_ms>=? AND ts_ms<?
-        AND topic<>'unknown' GROUP BY 1 ORDER BY 2 DESC LIMIT 10""", period)
+        AND topic<>'unknown' GROUP BY 1 ORDER BY 2 DESC,1 LIMIT 10""", period)
     def metric(x):
         return f"{x:,}" if x is not None else "미상"
     def table(rows):
         return ["| "+" | ".join(metric(v) if isinstance(v, int) else str(v) for v in row)+" |" for row in rows]
-    events = counts("""SELECT change,count(*) FROM ledger_changes
-        WHERE at>=? AND at<? GROUP BY change""", (since,end))
-    updates = dict(events)
+    new_sources = counts("""SELECT count(*) FROM ledger_changes
+        WHERE change='dataset' AND at>=? AND at<?""", (since,end))[0][0]
+    new_topics = counts("""SELECT count(*) FROM (
+        SELECT t.original_id, min(l.at) AS first_seen FROM activity_topics t
+        JOIN ledger_changes l ON l.change='topic' AND l.entity=t.topic_id
+        GROUP BY t.original_id HAVING first_seen>=? AND first_seen<?)
+        """, (since,end))[0][0]
+    period_decisions = counts("""SELECT id,original_id,decided,evidence_sha256,validation,result
+        FROM activity_decisions WHERE decided>=? AND decided<? ORDER BY id""", (since,end))
+    activities = activity_ledger.report(db, since, end)
+    question_counts = counts("""SELECT count(DISTINCT CASE WHEN t.question <> 'unknown'
+            THEN t.question END),count(DISTINCT a.original_id),count(DISTINCT e.thread),
+            count(DISTINCT CASE WHEN t.question='unknown' OR a.original_id IS NULL THEN e.thread END)
+        FROM usage_events e LEFT JOIN activity_topics a ON a.session=e.session AND a.topic_id=e.topic
+        LEFT JOIN research_topics t ON t.session=a.session AND t.topic_id=a.original_id
+        WHERE e.kind='child' AND e.session=? AND e.ts_ms>=? AND e.ts_ms<?""", period)[0]
+    # Only interval facts contribute. New inventory, reading progress and
+    # sync diagnostics must not generate revisions of unrelated old reports.
+    signature = hashlib.sha256(json.dumps(
+        [data, proxy, attempts, outcomes, period_decisions, new_sources, new_topics, materials, costs, activities, question_counts],
+        ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    originals = snapshots["originals"]
+    excluded = snapshots["receipt_exclusions"]
     lines = [
         f"# {session} 연구 및 자원 통계", "",
         f"{stamp(since)} 이상 {stamp(end)} 미만 KST. 원장 보유 수는 집계 시점의 누적값이다.", "",
         "## 자료와 판단", "",
-        f"- 연구 주제·과제 {snapshots['topics']:,}건, 자료 식별자 {nsrc:,}개, 접근 가능 표시 {available:,}개, "
-        f"증거 연결 {used:,}개, 중복 관계 미상 {missing:,}개. 문헌에서 언급만 된 자료도 식별자에 포함된다.",
-        f"- 이전 색인 이후 이 기간에 처음 등록한 자료 {updates.get('dataset',0):,}개, "
-        f"신규 주제·과제 {updates.get('topic',0):,}개. 첫 소급 수집은 제외한다.",
+        f"- 원본 주제·과제 {originals:,}개, 병렬 구성원을 포함한 개별 기록 {snapshots['topics']:,}건. "
+        f"미확인 근거로 판단 통계에서 제외한 기록은 누적 {excluded:,}건이다.",
+        f"- 자료 식별자 {nsrc:,}개, 접근 가능 표시 {available:,}개, 공개 등록 표시 {published:,}개, "
+        f"정식 후보 증거 연결 {used:,}개, 중복 관계 미상 {missing:,}개. 등록과 분석을 구분한다.",
+        f"- 이 구간에 처음 색인한 자료 {new_sources:,}개, 원본 주제·과제 {new_topics:,}개. 첫 소급 수집은 제외한다.",
         f"- 명시적으로 기록한 판단 {outcomes[0]}건, 검산 완료 {outcomes[1]}건, 사람 실측 기반 AG2 비교 주제 {outcomes[2]}개, "
         f"독립 검증 확인 {outcomes[3]}건, 학습 실행 {outcomes[4]}건, 복수 출처 {outcomes[5]}건, "
         f"늦게 발견한 오류 {outcomes[6]}건, 음성·보류·중단 {outcomes[7]}건.",
         "- 판단 기록이 없는 기간에는 실제 성과 수를 추정하지 않는다. 미확인 자료는 독립 재현으로 세지 않는다.",
-        "", "## 모델 사용량", "",
+        f"- 사용량 기록에서 확인한 질문 문구 {question_counts[0]:,}개, 원본 과제 {question_counts[1]:,}개, "
+        f"하위 실행 {question_counts[2]:,}개, 질문 미상 실행 {question_counts[3]:,}개. "
+        "일치하는 질문 문구만 합산한다. 실행은 스레드 단위이며 각 실행에서 여러 응답이 나올 수 있다.",
+        "", *activities, "", "## 모델 사용량", "",
         f"호출별 입력에서 캐시 읽기를 빼고 출력을 합하면 {total:,}토큰이다. 검산 {verified:,}토큰. "
-        + (f"기록한 사람 실측 비교당 {verified/outcomes[2]:,.0f} 검산 토큰." if outcomes[2] else "판단당 검산량은 미정이다."),
+        + (f"검산 토큰 비중 {verified / total:.1%}." if total else "사용량 미확인."),
         "", "| 구분 | 역할 | 모델 | 강도 | 응답 | 입력 | 캐시 읽기 | 쓰기 | 출력 | 비교 토큰 |",
         "|---|---|---|---|---:|---:|---:|---:|---:|---:|", *table(data), "",
         f"프록시에는 총 {metric(proxy[0])}건, 오류 {metric(proxy[1])}건, 추가 전송 {metric(proxy[2])}회, "
@@ -192,16 +220,17 @@ def report(db, session, end, snapshots, usage):
         f"실패·차단된 시도에 기록된 비교 토큰 {metric(attempts[2])}. 메인 사용량은 첫 표에 포함된다.",
         "대기열 연결이 없는 세션에서 재시도·실패 횟수는 미상이다. 검산 분류는 배정 또는 명시적 문구를 기준으로 한다.",
         "프록시와 세션은 같은 사용량을 서로 다른 시점에 기록한다. 두 합계를 더하지 않는다. 비용은 모델별 단가에 따라 달라진다.",
-        "", "## 자료 유형과 기여 유형별 귀속", "",
+        "", "## 최초 배정에 명시된 자료 유형과 기여 유형", "",
         "| 자료 | 기여 | 실행 스레드 | 비교 토큰 |", "|---|---|---:|---:|", *table(materials),
         "", "메인과 출처가 불확실한 작업은 미상으로 남긴다. 업무 지시 또는 명시된 자료 분류에 따른 참고 통계다.",
-        "", "| 귀속 가능한 주제·과제 상위 10건 | 비교 토큰 |", "|---|---:|", *table(costs), "",
-        "## 기록 범위", "",
+        "", "| 병렬 구성원을 합친 원본 주제·과제 상위 10건 | 비교 토큰 |", "|---|---:|", *table(costs), "",
+        *reader_metrics.report(db), "", "## 기록 범위", "",
         f"이번 수집에서 원본 로그 누락 {usage['missing_rollout']}개, 프록시 누락 {usage['missing_proxy']}개, "
         f"파싱 불가 {usage['invalid_rollout'] + usage['invalid_proxy']}건, 큰 행 건너뜀 {usage['oversized']}건.",
         "메인은 별도 해석에 다섯 유형의 진전·미룬 근거, 선행 연구와 차이, 새 DB의 실사용, AG2 대조와 "
         "모델 학습 결과, CS 학회 방법, 독립성과 중복, 검산 상태, 비용과 다음에 판단이 바뀔 조건을 남긴다.",
     ]
+    lines.extend(["", f"<!-- interval-sha256 {signature} -->"])
     return "\n".join(lines)+"\n"
 
 
@@ -212,6 +241,12 @@ def index(db, session, base, folder, parent, home, now):
     stats = usage_ledger.sync(db, session=session, thread=parent, state_path=home/".codex/state_5.sqlite",
                               usage_path=home/".opencodex/usage.jsonl", jobs_path=jobs)
     db.execute(_DECISIONS)
+    db.execute("""CREATE VIEW IF NOT EXISTS usage_original_model AS
+        SELECT session, topic AS original_id, model, effort,
+               count(DISTINCT thread) AS runs, count(*) AS responses,
+               sum(cost_tokens) AS cost_tokens
+        FROM usage_events WHERE topic <> 'unknown'
+        GROUP BY session,topic,model,effort""")
     db.execute("""CREATE TABLE IF NOT EXISTS ledger_changes(
         change TEXT, entity TEXT, at INTEGER, PRIMARY KEY(change,entity)) WITHOUT ROWID""")
     db.execute("CREATE TABLE IF NOT EXISTS ledger_meta(key TEXT PRIMARY KEY,value TEXT)")
@@ -220,6 +255,9 @@ def index(db, session, base, folder, parent, home, now):
         raise ValueError("wrong ledger")
     snapshot = research_ledger.sync(db, session=session, study_root=base, jobs_path=jobs,
                                     metadata_path=folder/"research_ledger.json")
+    activity = activity_ledger.sync(db, session=session, study_root=base, folder=folder, jobs_path=jobs)
+    snapshot.update(originals=activity["originals"], receipt_exclusions=activity["excluded"])
+    snapshot["reading"] = reader_metrics.sync(db, session=session, study_root=base, folder=folder)
     for kind in ("dataset", "topic"):
         db.execute(f"""INSERT OR IGNORE INTO ledger_changes
             SELECT ?,{kind}_id,? FROM research_{kind}s WHERE session=?""",
@@ -227,6 +265,59 @@ def index(db, session, base, folder, parent, home, now):
     db.executemany("INSERT OR REPLACE INTO ledger_meta VALUES(?,?)",
                    [("session", session), ("indexed_at", str(now))])
     return snapshot, stats
+
+
+_FROZEN = re.compile(r"^([0-9]{8}-(?:0450|1650))(?:\.r([0-9]+))?\.md$")
+_DIGEST = re.compile(r"<!-- interval-sha256 ([0-9a-f]{64}) -->")
+
+
+def archive(db, folder, session, end, now, snapshot, stats):
+    """Keep immutable first editions and append corrections for any prior window.
+
+    Re-index old v6 reports exactly once. Those reports have no interval digest.
+    Only compare the closed interval, not cumulative values or reader snapshots.
+    """
+    directory = private(folder / "reports")
+    editions = {}
+    for file in directory.iterdir():
+        match = _FROZEN.fullmatch(file.name)
+        if not match:
+            continue
+        if file.is_symlink() or not file.is_file():
+            raise ValueError("invalid report path")
+        key, revision = match.groups()
+        editions.setdefault(key, {})[int(revision or "0")] = file
+    latest = end.strftime("%Y%m%d-%H%M")
+    editions.setdefault(latest, {})
+    changed, active, index = [], [], ["# 마감 통계 판본", "",
+        "같은 구간에서는 마지막 판본을 사용한다. 원본과 정정본을 합산하지 않는다.", ""]
+    asof = datetime.fromtimestamp(now, KST).strftime("%Y-%m-%d %H:%M:%S KST")
+    for label, versions in sorted(editions.items(), reverse=True):
+        if label > latest:
+            continue
+        cutoff = datetime.strptime(label, "%Y%m%d-%H%M").replace(tzinfo=KST)
+        data = report(db, session, int(cutoff.timestamp()), snapshot, stats)
+        if not versions:
+            first = directory / f"{label}.md"
+            atomic(first, data)
+            versions[0] = first
+        else:
+            n = max(versions)
+            prior = versions[n].read_text()
+            old = _DIGEST.search(prior)
+            if not old or old.group(1) != _DIGEST.search(data).group(1):
+                cause = "v7 최초 재집계" if not old else "뒤늦게 반영된 구간 기록"
+                item = directory / f"{label}.r{n+1:03d}.md"
+                line = f"정정본 {n+1} · {asof} · {cause}. 이전 판본은 {versions[n].name}이다."
+                atomic(item, data.replace("\n", "\n\n" + line + "\n", 1))
+                versions[n+1] = item
+                changed.append(item.name)
+        current = versions[max(versions)]
+        if max(versions):
+            active.append(current.name)
+        index.append(f"- {label} [{current.name}]({current.name}) · 정정 {max(versions)}회")
+    atomic(directory / "INDEX.md", "\n".join(index) + "\n")
+    return editions[latest][0].name, changed, active
 
 
 def sync(work, home, session, now=None):
@@ -251,11 +342,18 @@ def sync(work, home, session, now=None):
                 end -= timedelta(hours=12)
             elif stamp >= end + timedelta(hours=12):
                 end += timedelta(hours=12)
-            last = private(folder/"reports") / (end.strftime("%Y%m%d-%H%M")+".md")
-            if not last.exists():
-                atomic(last, report(db, session, int(end.timestamp()), snapshot, stats))
-            atomic(folder/"latest.md", report(db, session, now, snapshot, stats))
-            return {"session": session, "index": snapshot, "sync": stats, "report": last.name}
+            with db:
+                db.execute("BEGIN")
+                last, changed, active = archive(
+                    db, folder, session, end, now, snapshot, stats)
+                body = report(db, session, now, snapshot, stats)
+            notes = ["", "## 마감 후 정정", "",
+                     "[최신 판본 목록](reports/INDEX.md)에서 이전 마감의 정정 여부를 확인한다. "
+                     "다음 연구 요약에 수정된 판단과 원인을 포함한다.", ""]
+            notes.extend(f"- [{name}](reports/{name})" for name in active[:8])
+            atomic(folder / "latest.md", body + "\n".join(notes) + "\n")
+            return {"session": session, "index": snapshot, "sync": stats,
+                    "report": last, "revisions": changed}
 
 
 def main():
@@ -286,6 +384,7 @@ def main():
                 else:
                     result = dict(db.execute("SELECT key,value FROM ledger_meta WHERE key<>'parent'"))
                     result.update(dict(db.execute("""SELECT 'topics',count(*) FROM research_topics
+                        UNION ALL SELECT 'originals',count(DISTINCT original_id) FROM activity_topics
                         UNION ALL SELECT 'datasets',count(*) FROM research_datasets
                         UNION ALL SELECT 'decisions',count(*) FROM decisions""")))
     print(json.dumps(result,ensure_ascii=False))

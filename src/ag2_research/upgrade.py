@@ -1,4 +1,4 @@
-"""Explicit policy upgrades. Unchanged v2 through v5 projects can migrate live."""
+"""Explicit policy upgrades. Unchanged v2 through v6 projects can migrate live."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from contextlib import closing
 from importlib.resources import files
 from pathlib import Path
 
-from .policy import FABLE, SONNET, checked_root, encode, inside, profile, v5_profile
+from .policy import FABLE, SONNET, checked_root, encode, inside, profile, v5_profile, v6_profile
 from .queue import _meta, _path
 
 
@@ -65,12 +65,15 @@ def _unique_fields(pairs: list[tuple]) -> dict:
 def _source_version(original: bytes, live: bool) -> int:
     prior = json.loads(original, object_pairs_hook=_unique_fields)
     version = prior.get("schema") if isinstance(prior, dict) else None
-    if type(version) is not int or version not in (1, 2, 3, 4, 5):
+    if type(version) is not int or version not in (1, 2, 3, 4, 5, 6):
         raise ValueError("unknown project policy")
     # Canonical JSON distinguishes booleans, integers and floats even when
     # Python considers them equal. The database also pins the original bytes.
     policy = encode(prior)
-    if version == 5:
+    if version == 6:
+        if policy != encode(v6_profile()):
+            raise ValueError("expected the unchanged v6 profile")
+    elif version == 5:
         if policy != encode(v5_profile()):
             raise ValueError("expected the unchanged v5 profile")
     elif version == 4:
@@ -80,7 +83,7 @@ def _source_version(original: bytes, live: bool) -> int:
         if policy != encode(_v3_profile()):
             raise ValueError("expected the unchanged v3 profile")
     elif live and (version != 2 or policy != encode(_v2_profile())):
-        raise ValueError("live migration requires the unchanged v2 through v5 profile")
+        raise ValueError("live migration requires the unchanged v2 through v6 profile")
     return version
 
 
@@ -196,6 +199,29 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes, *, live: bool = 
             or guide.read_bytes() not in (prior_guide, instructions)
         ):
             raise ValueError("unknown or locally modified project policy")
+        if version == 6:
+            # A v7 rollout changes only the distributed guide. Validate the
+            # previous seal and leave the persistent workspace guide in place.
+            seal = db.execute("SELECT value FROM meta WHERE key='policy_v6_sha256'").fetchone()
+            manifest = inside(root, "checkpoints/policy-v6.sha256")
+            if seal or manifest.exists():
+                if not seal or hashlib.sha256(manifest.read_bytes()).hexdigest() != seal[0]:
+                    raise ValueError("altered v6 policy seal")
+                for line in manifest.read_text().splitlines():
+                    expected, path = line.split("  ", 1)
+                    if path == "AGENTS.md":
+                        data_to_check = prior_guide
+                    elif path == "config/profile.json":
+                        data_to_check = original
+                    elif path == "../../AGENTS.md":
+                        host = root.parents[1] / "AGENTS.md"
+                        if host.resolve() != host:
+                            raise ValueError("linked workspace guide")
+                        data_to_check = host.read_bytes()
+                    else:
+                        data_to_check = inside(root, path).read_bytes()
+                    if hashlib.sha256(data_to_check).hexdigest() != expected:
+                        raise ValueError(f"altered v6 policy file {path}")
         if not recovering:
             if guide.read_bytes() != prior_guide:
                 raise ValueError("unexpected project instructions")

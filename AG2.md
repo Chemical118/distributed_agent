@@ -20,9 +20,9 @@ Both `start` and `resume` launch Codex. Each requires a clean checkout and the e
 
 Finish or stop the old coordinator before restarting the same command. Restarting creates a fresh conversation over the durable queue. Review outstanding tickets before reassigning work. A changed commit, profile or local instructions will not overwrite prior state. Check changes and retain a separate record of any migration.
 
-### Migrate an existing run to v6
+### Migrate an existing run to v7
 
-Keep the old source revision pinned in the queue until the migration. For a v3, v4 or v5 installation with unmodified policy files, keep work in progress running, briefly hold new claims, and use the queue's exact prior revision. The offline path omits `--live` and requires a drained coordinator. Back up user files before any migration.
+Keep the old source revision pinned in the queue until the migration. For a v3, v4, v5 or v6 installation with unmodified policy files, keep work in progress running, briefly hold new claims, and use the queue's exact prior revision. The offline path omits `--live` and requires a drained coordinator. Back up user files before any migration.
 
 ```bash
 export PYTHONPATH="$PWD/src"
@@ -35,11 +35,17 @@ python -B -m ag2_research --root "$work" model-order scripts/ag2_workspace/model
 python -B -m ag2_research --root "$work" model-orders
 ```
 
-When upgrading a live v5 workspace, migrate the queue **before** installing the new shared instructions. The migration archives the exact previously reviewed workspace guide. Then follow the [workspace update instructions](scripts/ag2_workspace/README.md) and seal the new policy.
+When upgrading a live v5 or v6 workspace, migrate the queue **before** installing the new shared instructions. A v6 migration verifies the prior seal and retains the original workspace guide and historical manifests. Then follow the [workspace update instructions](scripts/ag2_workspace/README.md) and seal the new policy.
 
 Run the upgrade only when the old revision differs from the target. The migration verifies the original, saves the old guide, profile and consistent SQLite snapshot, and changes managed files and metadata under a write lock. The old verified v2 routing upgrade is also supported. Repeating the same migration with the original revision is idempotent. Reload the instructions, current user orders, queue state and 12-hour report process when updating live. Existing seed decisions, attempts, budget and report clock are preserved. Record new evidence under a new ID.
 
 For previously started tasks, preserve any manual assignment overrides until settlement, including pending retries. Check the original receipts before dispatch. Never replay an already completed attempt or release a blocked task during migration. Finish untagged work as a report and register separate tracked validation and submission tasks. The new routing order governs first claims after registration.
+
+## Select the review a decision needs
+
+An exploratory public-data check can start without a panel. Keep untouched validation material closed until the design and independent checks are ready. Choose hypothesis generation when a new hypothesis is needed, direction for prioritization, methods for study design and challenge for a claim worth stress testing. Register distinct decisions separately. The batch CLI checks new assignments for identical review questions with the same inputs, including earlier registrations. Retrying an identical registration is idempotent. Each selected panel keeps its independent model assignments.
+
+One valid report can support the next permitted step. A peer may still be working or may have failed technically. The coordinator keeps their assignment open and records any later dissent. The queue records the hash and source of each report supplied through a dependency. No substitution waives required evidence, explicit holds, access restrictions or safety decisions. A single opinion cannot establish consensus. Use the [history scan](scripts/ag2_workspace/LEDGER.md) to identify partial panels and technical interruptions without replaying old tasks.
 
 ## Operate the queue
 
@@ -122,4 +128,4 @@ PYTHONPATH=src python -B -m unittest discover -s tests -p 'test_ag2_*.py'
 
 The tests use disposable directories, invented measurements and a fake CLI. The mount check is skipped on machines without user namespaces. The exchange tests use a separate tmux socket and synthetic ballots. No credentials are needed.
 
-The v6 [hold and audit procedure](scripts/ag2_workspace/README.md#보류와-과거-입력-검사) separates pending work from explicit holds. A hold applies to queued IDs only, including unstarted retries. Keep old hash lists and archived policies in place and use the v6 checker after migration.
+The v7 [hold and audit procedure](scripts/ag2_workspace/README.md#보류와-과거-입력-검사) separates pending work from explicit holds. A hold applies to queued IDs only, including unstarted retries. Keep old hash lists and archived policies in place and use the v7 checker after migration.

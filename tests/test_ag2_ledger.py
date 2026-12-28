@@ -53,6 +53,8 @@ class ReportingTests(unittest.TestCase):
         path = self.folder / "reports" / first["report"]
         body = path.read_text()
         self.assertIn("50토큰", body)
+        self.assertIn("\n## 모델 사용량\n", body)
+        self.assertGreater(len(body.splitlines()), 20)
         self.assertEqual(self.refresh(600)["sync"]["rollout_added"], 0)
         self.assertEqual(path.read_text(), body)
         self.assertEqual(self.refresh(43200)["report"], "20260102-1650.md")
@@ -74,8 +76,18 @@ class ReportingTests(unittest.TestCase):
                           dict(result="hold"), dict(human=1)):
                 with self.assertRaises(ValueError):
                     ledger.record(db, self.base, receipt | patch)
-        self.refresh(30)
+        original = self.folder / "reports/20260102-0450.md"
+        previous = original.read_bytes()
+        correction = self.refresh(30)
+        self.assertEqual(correction["revisions"], ["20260102-0450.r001.md"])
         self.assertIn("AG2 비교 주제 1개", (self.folder / "latest.md").read_text())
+        amended = original.with_name(correction["revisions"][0])
+        self.assertIn("AG2 비교 주제 1개", amended.read_text())
+        self.assertEqual(previous, original.read_bytes())
+        self.assertEqual(self.refresh(43200)["revisions"], [])
+        self.assertIn(amended.name, (self.folder / "latest.md").read_text())
+        self.assertIn(amended.name, (original.parent / "INDEX.md").read_text())
+        self.assertEqual(previous, original.read_bytes())
 
     def test_active_goals_must_be_unique(self):
         with closing(sqlite3.connect(self.home / ".codex/goals_1.sqlite")) as db, db:

@@ -15,6 +15,12 @@ SECTION = "## AG2 persistent research (ag_toy)"
 NEXT = "## Explaining work to the user"
 OLD_SECTION = "c01ba6d8f0f2c12b819727de459ce24e42cddab70f68cb601966ee5a12555476"
 READ_SECTION = "## 독자별 실제 열람 범위"
+V6_READER = {
+    "read_ranges.py": "bda031d81f6433cc05ab29ef8cb2cb5d25caed23c3e222985d2dbd04541b16bb",
+    "reading_log.py": "6c31c82a5489eab366c7db4884eebb9d141f4585060edd0bf9c52dac0bfff139",
+    "reading_source.py": "e737507a5dc6b0afbfa0278ab8827c412f897be47902ca139b2f9097f7932d2f",
+    "test_read_ranges.py": "cbb1b8068453e20275d80fc093ee40c511f88eed35b6ea13426a9be1b88e7f10"
+}
 REV = ("receipts.py", "test_receipts.py", "literature.json", "reviewers.json", "user_orders.py")
 
 
@@ -74,7 +80,7 @@ def install(check=False):
     files += [(src, WORK / "tools" / src.name) for src in sorted((HERE / "tools").iterdir())
               if src.suffix in {".py", ".md"}]
     files += [(HERE / "attach_reporter.py", dist / "attach_reporter.py")]
-    files += [(HERE / "audit_policy.py", dist / "audit-policy-v6.py")]
+    files += [(HERE / "audit_policy.py", dist / "audit-policy-v7.py")]
     files += [(src, units / src.name) for src in sorted((HERE / "systemd").glob("ag2-ledger@.*"))]
     for src, dst in files:
         if dst.is_symlink():
@@ -98,7 +104,10 @@ def install(check=False):
                 raise ValueError(f"missing {dst.name}")
             write(dst, content)
         elif dst.read_bytes() != content:
-            if (dst.parent == WORK / "tools" and dst.name not in
+            if (not check and dst.parent == WORK / "tools"
+                    and V6_READER.get(dst.name) == hashlib.sha256(dst.read_bytes()).hexdigest()):
+                write(dst, content)
+            elif (dst.parent == WORK / "tools" and dst.name not in
                     {"README.md", "read_ranges.py", "reading_log.py", "reading_source.py", "test_read_ranges.py"}):
                 print("Preserved existing project utility", dst.name)
             elif dst.name not in {"literature.json", "reviewers.json"} or not (review / "user-model-orders.json").exists():

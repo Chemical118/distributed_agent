@@ -9,6 +9,8 @@ import sqlite3
 import tempfile
 import unittest
 
+from ag2_research.orders import FABLE_PEER, OPUS_PEER, peer_id
+
 MODULE = Path(__file__).resolve().parents[1] / "scripts/ag2_workspace/usage_ledger.py"
 spec = importlib.util.spec_from_file_location("usage_ledger", MODULE)
 usage_ledger = importlib.util.module_from_spec(spec)
@@ -19,6 +21,10 @@ BEFORE = "2026-01-01T02:59:59.999Z"
 NOON = "2026-01-01T03:00:00Z"
 MIDNIGHT = "2026-01-01T15:00:00Z"
 PRIVATE = "SYNTHETIC_DO_NOT_PERSIST"
+TASK_GROUPS = """CREATE TABLE task_groups(
+    task TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id),
+    source TEXT NOT NULL REFERENCES tasks(id)
+)"""
 
 
 def millis(time):
@@ -66,12 +72,12 @@ class UsageLedgerTests(unittest.TestCase):
         """)
         self.main = self.add("parent", parent=None)
 
-    def add(self, tid, *, parent="parent", prompt=PRIVATE, model="default"):
+    def add(self, tid, *, parent="parent", prompt=PRIVATE, model="default", effort="medium"):
         path = self.root / (tid + ".jsonl")
         path.touch()
         with self.codex:
             self.codex.execute("INSERT INTO threads VALUES(?,?,?,?,?,?)",
-                               (tid, str(path), prompt, model, "medium", millis(BEFORE) - 1000))
+                               (tid, str(path), prompt, model, effort, millis(BEFORE) - 1000))
             if parent:
                 self.codex.execute("INSERT INTO thread_spawn_edges VALUES(?,?)", (parent, tid))
         return path
@@ -147,6 +153,80 @@ class UsageLedgerTests(unittest.TestCase):
         self.assertEqual((stats["bytes_read"], stats["rollout_added"]), (0, 0))
         self.assertEqual(self.rows("SELECT role FROM usage_events WHERE kind='child' ORDER BY thread"),
                          [(expected,) for _, _, expected in cases])
+        self.assert_private()
+
+    def test_persistent_paper_tools_in_body_and_fallbacks_relabel_in_place(self):
+        prefix = PRIVATE + "가" * 450
+        cases = [
+            ("anthropic/claude-opus-5-6", "xhigh", "논문을 tools/read_ranges.py로 읽으세요.", "reading"),
+            ("anthropic/claude-sonnet-5-6", "xhigh", "문헌 목록을 read_ranges로 확인하세요.", "survey"),
+            ("gpt-6.3-astra", "high", "tools/read_ranges.py 사용. 논문 본문 확인.", "reading"),
+            ("gpt-6.3-astra", "medium", "초록 및 Discussion 확인. read_ranges 사용.", "survey"),
+        ]
+        for i, (model, effort, body, _) in enumerate(cases):
+            self.add(f"reader-{i}", model=model, effort=effort, prompt=prefix + body).write_bytes(line(record()))
+        self.sync()
+        # Simulate an older ledger with metered but unclassified children.
+        with self.db:
+            self.db.execute("UPDATE usage_threads SET role='unknown' WHERE kind='child'")
+        stats = self.sync()
+        self.assertEqual((stats["bytes_read"], stats["rollout_added"]), (0, 0))
+        self.assertEqual(self.rows("""SELECT thread,model,effort,role,cost_tokens FROM usage_events
+                                      ORDER BY thread"""),
+                         [(f"reader-{i}", model, effort, role, 42)
+                          for i, (model, effort, _, role) in enumerate(cases)])
+        changes = self.db.total_changes
+        self.sync()
+        self.assertEqual(self.db.total_changes, changes)
+        self.sync(session="ag_toy_dist_run")
+        self.assertEqual(self.rows("""SELECT DISTINCT role FROM usage_events
+                                      WHERE session='ag_toy_dist_run'"""), [("unknown",)])
+        self.assert_private()
+
+    def test_persistent_paper_tools_require_evidence_and_an_unambiguous_assignment(self):
+        opus, astra = "claude-opus-5-6", "gpt-6.3-astra"
+        body = " " + PRIVATE + "가" * 450 + " 논문과 문헌의 초록 및 Discussion. tools/read_ranges.py 사용."
+        cases = [
+            (opus, "xhigh", "Your role is verification." + body + " 정독", "verification"),
+            (opus, "xhigh", "독립 검산 담당입니다." + body + " 정독", "verification"),
+            (opus, "xhigh", "데이터 통합 담당입니다." + body + " 정독", "data_integration"),
+            ("claude-sonnet-5-6", "xhigh", "역할: analysis" + body + " 문헌 조사", "analysis"),
+            (astra, "high", "role=data_integration" + body, "data_integration"),
+            (opus, "xhigh", "role=reading. role=survey." + body, "unknown"),
+            (opus, "xhigh", "독립 검산과 논문 정독 담당입니다." + body, "unknown"),
+            (opus, "xhigh", body + " 정독 및 문헌 조사", "unknown"),
+            (astra, "medium", "데이터 탐색과 모델링을 함께 진행하세요." + body, "unknown"),
+            (opus, "xhigh", "논문과 문헌의 초록 및 Discussion.", "unknown"),
+            (opus, "xhigh", "tools/read_ranges.py 사용.", "unknown"),
+            (opus, "xhigh", "논문 목록과 custom_read_ranges.py", "unknown"),
+            (opus, "high", "낮은 강도." + body, "unknown"),
+            (astra, "max", "최대 강도." + body, "unknown"),
+            ("claude-fable-5-2", "high", "기타." + body, "unknown"),
+        ]
+        for i, (model, effort, prompt, _) in enumerate(cases):
+            self.add(f"worker-{i:02}", model=model, effort=effort, prompt=prompt)
+        self.add("assigned", model=opus, effort="xhigh", prompt=body)
+        with self.codex:
+            self.codex.execute("ALTER TABLE threads ADD COLUMN agent_role TEXT")
+            self.codex.execute("UPDATE threads SET agent_role='verification' WHERE id='assigned'")
+        self.sync()
+        self.assertEqual(self.rows("SELECT role FROM usage_threads WHERE kind='child' ORDER BY thread"),
+                         [("verification",)] + [(expected,) for _, _, _, expected in cases])
+        self.assert_private()
+
+    def test_direction_panel_replaces_paper_inference_on_retained_thread(self):
+        prompt = PRIVATE + " 논문 확인. tools/read_ranges.py"
+        self.add("opus", model="claude-opus-5-6", effort="xhigh", prompt=prompt).write_bytes(line(record()))
+        self.sync()
+        self.assertEqual(self.rows("SELECT role FROM usage_events"), [("reading",)])
+        self.add("fable", model="claude-fable-5-2", effort="high", prompt=prompt)
+        self.add("astra", model="gpt-6.3-astra", effort="max", prompt=prompt)
+        with self.codex:
+            self.codex.execute("DELETE FROM thread_spawn_edges WHERE child_thread_id='opus'")
+        self.assertEqual(self.sync()["bytes_read"], 0)
+        self.assertEqual(self.rows("SELECT role,count(*) FROM usage_threads WHERE kind='child' GROUP BY role"),
+                         [("direction", 3)])
+        self.assertEqual(self.rows("SELECT role,cost_tokens FROM usage_events"), [("direction", 42)])
         self.assert_private()
 
     def test_same_brief_panel_precedes_keywords_and_only_at_close_times(self):
@@ -355,6 +435,129 @@ class UsageLedgerTests(unittest.TestCase):
                          [("unknown", None, None)])
         self.assertEqual(self.rows("SELECT topic,task,attempt,outcome FROM usage_events WHERE thread='third'"),
                          [("job-1", "job-1", 3, "report")])
+        self.assert_private()
+
+    def test_dist_group_sources_verify_original_briefs_and_prefer_current_groups(self):
+        jobs = sqlite3.connect(self.jobs)
+        self.addCleanup(jobs.close)
+        jobs.row_factory = sqlite3.Row
+        jobs.execute("PRAGMA foreign_keys=ON")
+        jobs.execute("CREATE TABLE tasks(id TEXT PRIMARY KEY, spec TEXT)")
+        source = dict(role="synthesis", track="method", question=PRIVATE, heads=["a", "b"],
+                      after=[], inputs={"data/example.tsv": digest("input"), "data/b.tsv": digest("b")})
+
+        def pair(task, original=source, **changes):
+            member = "parallel-opus-" + task
+            jobs.execute("INSERT INTO tasks VALUES(?,?)", (task, json.dumps(dict(original, id=task))))
+            spec = dict(original, id=member)
+            spec.update(changes)
+            jobs.execute("INSERT INTO tasks VALUES(?,?)", (member, json.dumps(spec, indent=2, sort_keys=True)))
+
+        with jobs:
+            pair("match")
+            pair("changed", question="a different question")
+            pair("inputs", inputs={**source["inputs"], "data/example.tsv": digest("new")})
+            pair("heads", heads=["a", "c"])
+            pair("after", after=["other"])
+            pair("role", role="survey")
+            pair("no-role", original={"question": PRIVATE})
+            pair("no-brief", original={"role": "analysis"})
+            pair("bad/id")
+            pair("malformed")
+            jobs.execute("UPDATE tasks SET spec='bad' WHERE id='malformed'")
+            jobs.execute("INSERT INTO tasks VALUES('parallel-opus-absent',?)", (json.dumps(source),))
+        self.assertEqual(usage_ledger.group_sources(jobs), {"parallel-opus-match": "match"})
+        with jobs:
+            jobs.execute(TASK_GROUPS)
+            jobs.executemany("INSERT INTO task_groups(task,source) VALUES(?,?)",
+                             [("changed", "changed"), ("parallel-opus-match", "changed"),
+                              ("parallel-opus-changed", "changed"), ("inputs", "bad/id")])
+        expected = {"changed": "changed", "parallel-opus-match": "changed", "parallel-opus-changed": "changed"}
+        self.assertEqual(usage_ledger.group_sources(jobs), expected)
+        self.assertEqual(usage_ledger.group_sources(self.jobs), expected)
+
+    def test_legacy_opus_and_fable_ids_at_queue_length_limit_and_collisions(self):
+        jobs = sqlite3.connect(self.jobs)
+        self.addCleanup(jobs.close)
+        jobs.execute("CREATE TABLE tasks(id TEXT PRIMARY KEY, spec TEXT)")
+
+        def task(name, question=PRIVATE):
+            spec = dict(id=name, role="hypothesis", question=question, inputs={}, heads=["a"], after=[])
+            jobs.execute("INSERT INTO tasks VALUES(?,?)", (name, json.dumps(spec)))
+
+        expected = {}
+        for length in (81, 82, 83, 96):
+            source = "x" * length
+            task(source)
+            for peer in (OPUS_PEER, FABLE_PEER):
+                member = peer_id(source, peer)
+                task(member)
+                expected[member] = source
+        task("parallel-fable-missing")
+        task("parallel-fable-parallel-fable-missing")
+        task("short")
+        task("parallel-opus-" + digest("short"))
+        task("parallel-fable-short", question="other work")
+        self.assertEqual(usage_ledger.group_sources(jobs), expected)
+        # Both a literal and a hashed source now match this pair of IDs.
+        task(digest("x" * 96))
+        for peer in (OPUS_PEER, FABLE_PEER):
+            del expected[peer_id("x" * 96, peer)]
+        self.assertEqual(usage_ledger.group_sources(jobs), expected)
+
+    def test_dist_parallel_topics_relabel_retained_attempts_without_repricing(self):
+        opus, astra = "claude-opus-5-6", "gpt-6.3-astra"
+        self.add("failed", model=opus, effort="xhigh").write_bytes(line(record()) + line(record(MIDNIGHT)))
+        self.add("blocked", model=opus, effort="xhigh")
+        self.add("fallback", model=astra, effort="high").write_bytes(line(record()))
+        self.add("legacy", model=astra, effort="high").write_bytes(line(record()))
+        self.add("separate").write_bytes(line(record()))
+        jobs = sqlite3.connect(self.jobs)
+        self.addCleanup(jobs.close)
+        jobs.executescript("""
+            CREATE TABLE attempts(agent TEXT UNIQUE,task TEXT,number INTEGER,outcome TEXT);
+            CREATE TABLE tasks(id TEXT PRIMARY KEY,spec TEXT);
+        """)
+        with jobs:
+            for task in ("source", "member", "parallel-opus-source", "parallel-opus-member"):
+                spec = dict(id=task, role="analysis", track="method", question=PRIVATE)
+                if task == "parallel-opus-member":
+                    spec["question"] = "independent work"
+                jobs.execute("INSERT INTO tasks VALUES(?,?)", (task, json.dumps(spec)))
+            jobs.executemany("INSERT INTO attempts VALUES(?,?,?,?)",
+                             [("failed", "member", 1, "failed"), ("blocked", "member", 2, "blocked"),
+                              ("fallback", "member", 3, "report"), ("legacy", "parallel-opus-source", 1, "report"),
+                              ("separate", "parallel-opus-member", 1, "report")])
+        self.sync(session="ag_toy_dist_run", jobs=self.jobs)
+        self.assertEqual(self.rows("SELECT topic FROM usage_events WHERE thread='legacy'"), [("source",)])
+        self.assertEqual(self.rows("SELECT topic FROM usage_events WHERE thread='fallback'"), [("member",)])
+        with self.codex:
+            self.codex.execute("DELETE FROM thread_spawn_edges WHERE child_thread_id='failed'")
+        with jobs:
+            jobs.execute(TASK_GROUPS)
+            jobs.executemany("INSERT INTO task_groups(task,source) VALUES(?,?)",
+                             [("source", "source"), ("member", "source")])
+        before = self.jobs.read_bytes()
+        stats = self.sync(session="ag_toy_dist_run", jobs=self.jobs)
+        self.assertEqual((stats["bytes_read"], stats["rollout_added"]), (0, 0))
+        self.assertEqual(self.jobs.read_bytes(), before)
+        changes = self.db.total_changes
+        self.sync(session="ag_toy_dist_run")
+        self.assertEqual(self.db.total_changes, changes)
+        self.assertEqual(self.rows("""SELECT DISTINCT topic,task,thread,model,effort FROM usage_events
+                                      ORDER BY thread"""),
+                         [("source", "member", "failed", opus, "xhigh"),
+                          ("source", "member", "fallback", astra, "high"),
+                          ("source", "parallel-opus-source", "legacy", astra, "high"),
+                          ("parallel-opus-member", "parallel-opus-member", "separate", "default", "medium")])
+        self.assertEqual(self.rows("""SELECT task,topic,attempts,retries,failed_attempts,blocked_attempts,
+                                      requests,cost_tokens,failed_cost_tokens FROM usage_task_cost ORDER BY task"""),
+                         [("member", "source", 3, 2, 2, 1, 3, 126, 84),
+                          ("parallel-opus-member", "parallel-opus-member", 1, 0, 0, 0, 1, 42, 0),
+                          ("parallel-opus-source", "source", 1, 0, 0, 0, 1, 42, 0)])
+        self.assertEqual(self.rows("""SELECT topic,sum(requests),sum(cost_tokens) FROM usage_12h
+                                      GROUP BY topic ORDER BY topic"""),
+                         [("parallel-opus-member", 1, 42), ("source", 4, 168)])
         self.assert_private()
 
     def test_repair_installed_view_and_count_blocked_costs_once(self):

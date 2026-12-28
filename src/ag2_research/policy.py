@@ -217,8 +217,12 @@ def v5_profile() -> dict:
     )
 
 
-def profile() -> dict:
+def v6_profile() -> dict:
     return _profile(6, {role: _role_profile(role) for role in ROLES})
+
+
+def profile() -> dict:
+    return _profile(7, {role: _role_profile(role) for role in ROLES})
 
 
 def packet(spec: dict, folder: Path, attempt: int, inputs: list[Path]) -> dict:

@@ -29,7 +29,7 @@ def configure(parser):
     upgrade = commands.add_parser("upgrade-policy", help="upgrade the pinned role policy")
     upgrade.add_argument("--from-revision", required=True)
     upgrade.add_argument(
-        "--live", action="store_true", help="migrate verified v2 through v5 to v6 with active work"
+        "--live", action="store_true", help="migrate verified v2 through v6 to v7 with active work"
     )
     commands.add_parser("model-orders", help="show recorded user orders and current model routes")
     cmd = commands.add_parser("model-order", help="record one authorized JSON route change for new work")
@@ -117,7 +117,7 @@ def _dispatch(args):
     if op == "seed":
         return seed(queue)
     if op == "add":
-        return queue.add(json.loads(inside(root, args.file).read_text()))
+        return queue.add(json.loads(inside(root, args.file).read_text()), select_reviews=True)
     if op == "hold":
         return queue.hold(args.ids, args.reason)
     if op == "claim":

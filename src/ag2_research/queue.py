@@ -52,12 +52,31 @@ CREATE INDEX IF NOT EXISTS by_state ON tasks(state);
 """
 RETRYABLE = {"refused", "failed", "invalid", "interrupted", "timeout"}
 BLOCKED = {"blocked", "safety", "access"}
+REPORTED = {"done", "negative"}
 # Prefer explicit blocked/safety/access outcomes. Catch unambiguous legacy
 # descriptions too, including Korean reports from both coordinators.
 _RESTRICTION = re.compile(
-    r"\b(?:safety|content[ _-](?:policy|filter)|(?:access|permission|authori[sz]ation)"
-    r"[ _-](?:denied|blocked|required|restricted|restrictions?)|forbidden|unauthori[sz]ed)\b"
-    r"|(?:안전|보안|생물안전|접근|권한|동의|이용)\s*(?:정책|제한|통제|거부|거절|불가|필요|위반|차단|없음)",
+    r"\b(?:safety|bio[ _-]?(?:safety|security)|bio(?:logical)?[ _-](?:policy|restrictions?)"
+    r"|bio(?:logical)?[ _-]risk[ _-](?:policy|restrictions?|refusal|block(?:ed)?)"
+    r"|(?:refused|blocked|denied) (?:due to|for) bio(?:logical)?[ _-]risk"
+    r"|content[ _-](?:policy|filter)|(?:access|permission|authori[sz]ation)"
+    r"[ _-](?:denied|blocked|required|restricted|restrictions?|policy)|forbidden|unauthori[sz]ed)\b"
+    r"|(?:생물(?:학적)?|바이오)\s*(?:안전|보안|위해|위험|제한|정책)"
+    r"|(?:안전|보안)상|(?:안전|보안|접근|권한|동의|이용)(?:이|가)?\s*"
+    r"(?:정책|제한|통제|거부|거절|불가|필요|위반|차단|없음|부족|금지)",
+    re.IGNORECASE,
+)
+# Strip only the outage phrase. A status number cannot override another
+# restriction in the message or turn a data usage limit into a rate limit.
+_SERVICE = r"(?:서버|모델|서비스|API)"
+_UNAVAILABLE = _SERVICE + r"\s*(?:접근|이용)\s*불가"
+_OUTAGE = re.compile(
+    rf"(?<!\w){_UNAVAILABLE}"
+    r"(?=\s*[:,(\[]?\s*(?:HTTP\s*)?(?:429|5\d\d)\b)"
+    rf"|(?:^|(?<=[,:\n])|(?<!\w){_SERVICE})\s*이용\s*제한"
+    r"(?=\s*[:,(\[]?\s*(?:HTTP\s*)?429\b)"
+    rf"|\b(?:429|5\d\d)\s*[:-]?\s*{_UNAVAILABLE}"
+    rf"|\b429\s*[:-]?\s*(?:{_SERVICE}\s*)?이용\s*제한",
     re.IGNORECASE,
 )
 
@@ -69,10 +88,10 @@ def _restricted(detail):
     message = re.sub(
         r"\bpermission denied (?:while )?(?:writing|creating|opening) (?:local )?"
         r"(?:cache/|/tmp/|temporary file\b)|"
-        r"\b(?:not (?:a |an )?|no )safety (?:refusal|restriction|violation)\b",
+        r"\b(?:not (?:a |an )?|no )(?:bio[ _-]?)?safety (?:refusal|restriction|violation)\b",
         "", detail or "", flags=re.IGNORECASE,
     )
-    return bool(_RESTRICTION.search(message))
+    return bool(_RESTRICTION.search(_OUTAGE.sub("", message)))
 
 
 def _text(value, label: str) -> str:
@@ -228,12 +247,12 @@ class Queue:
         with self._transaction() as db:
             if not db.execute(
                 """SELECT 1 FROM meta WHERE key IN
-                ('v1_revision','v2_revision','v3_revision','v4_revision','v5_revision')"""
+                ('v1_revision','v2_revision','v3_revision','v4_revision','v5_revision','v6_revision')"""
             ).fetchone():
                 return set()
             return {row[0] for row in db.execute("SELECT id FROM tasks")}
 
-    def add(self, specs: list[dict]) -> dict:
+    def add(self, specs: list[dict], *, select_reviews=False) -> dict:
         if not isinstance(specs, list) or not specs:
             raise ValueError("expected a nonempty JSON array of tasks in prerequisite order")
         jobs = [_normalize(self.root, spec) for spec in specs]
@@ -245,6 +264,11 @@ class Queue:
                     if old[0] != encode(job):
                         raise ValueError(f"task ID reused with changed input: {job['id']}")
                     continue
+                # The CLI and all jobs with a declared decision use the same
+                # check, including when split across files or concurrent adds.
+                if select_reviews or job.get("research_question") or job.get("decision_impact"):
+                    from .review_selection import check_new
+                    check_new(db, job)
                 for dep in job["after"]:
                     if not db.execute("SELECT 1 FROM tasks WHERE id=?", (dep,)).fetchone():
                         raise ValueError(f"unknown or forward dependency: {dep}")
@@ -353,6 +377,96 @@ class Queue:
         return dict(db.execute("SELECT task,source FROM task_groups"))
 
     @staticmethod
+    def _dependency_states(db, jobs, history):
+        """Honor receipts even if a partial restore left a stale task state."""
+        current = {job["id"]: job for job in jobs}
+        states = {key: job["state"] for key, job in current.items()}
+        for attempt in history:
+            key, outcome = attempt["task"], attempt["outcome"]
+            # Free text only describes the current unresolved failure. A
+            # completed fallback retains its decision under the original rules.
+            if outcome in BLOCKED or (
+                states.get(key) in {"queued", "failed"} and outcome in RETRYABLE
+                and attempt["number"] == current[key]["attempts"] and _restricted(attempt["detail"])
+            ):
+                states[key] = "blocked"
+            elif attempt["ended"] is None and states.get(key) in REPORTED:
+                states[key] = "active"
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_holds'"
+        ).fetchone():
+            for (key,) in db.execute("SELECT task FROM task_holds"):
+                states[key] = "held"
+        return states
+
+    @staticmethod
+    def _dependency_blocks(db, states, members):
+        """Trace restrictions through actual report handoffs and pinned experiment files."""
+        pending = [(key, key) for key, state in states.items() if state in BLOCKED or state == "held"]
+        if not pending:
+            return {}
+        children = {}
+        recorded = set()
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dependency_reports'"
+        ).fetchone():
+            for source, child in db.execute("""SELECT d.source,a.task FROM dependency_reports d
+                    JOIN attempts a ON a.ticket=d.ticket"""):
+                children.setdefault(source, set()).add(child)
+                recorded.add(child)
+        for child, attempts, deps, inputs in db.execute("""SELECT id,attempts,
+                json_extract(spec,'$.after'),json_extract(spec,'$.inputs') FROM tasks"""):
+            # Before report receipts, issued jobs required the exact named inputs.
+            if attempts and child not in recorded:
+                for source in json.loads(deps or "[]"):
+                    children.setdefault(source, set()).add(child)
+            for relative in json.loads(inputs or "{}"):
+                parts = Path(relative).parts
+                if len(parts) > 1 and parts[0] == "experiments":
+                    children.setdefault(parts[1], set()).add(child)
+        for key, source in members.items():
+            children.setdefault(key, set()).add(source)
+            children.setdefault(source, set()).add(key)
+
+        # Keep the original reason visible even across several downstream groups.
+        blocks = {}
+        while pending:
+            key, origin = pending.pop()
+            reasons = blocks.setdefault(key, {})
+            if origin in reasons:
+                continue
+            reasons[origin] = states[origin]
+            pending.extend((child, origin) for child in children.get(key, ()))
+        return blocks
+
+    @staticmethod
+    def _dependencies(spec, members, states, restricted, available):
+        """List choices for each required report, or None if this child must wait."""
+        if restricted.intersection(spec["after"]):
+            return None
+        for relative in spec["inputs"]:
+            parts = Path(relative).parts
+            if len(parts) > 1 and parts[0] == "experiments" and parts[1] in restricted:
+                return None
+
+        # A named report takes precedence over an unnamed sibling, even if
+        # a missing member sorts first. Keep all available named reports.
+        covered = {members[key] for key in spec["after"]
+                   if key in members and states.get(key) in REPORTED}
+        choices = []
+        for key in spec["after"]:
+            if states.get(key) in REPORTED:
+                choices.append([key])
+                continue
+            source = members.get(key)
+            if spec["role"] == "verification" or source not in available:
+                return None
+            if source not in covered:
+                choices.append(available[source])
+                covered.add(source)
+        return choices
+
+    @staticmethod
     def _group_specs(db, spec, rows, unavailable):
         """Reuse an unstarted, identical v5 peer. Never repair a partial run by dispatch."""
         source = spec["id"]
@@ -406,16 +520,19 @@ class Queue:
                 raise ValueError("claim-group requires a parallel group order")
             rows = {
                 r["id"]: r for r in db.execute(
-                    "SELECT id,spec,state,attempts FROM tasks ORDER BY attempts DESC,rowid"
+                    "SELECT id,spec,state,attempts,report_hash FROM tasks ORDER BY attempts DESC,rowid"
                 )
             }
-            completed = {key for key, r in rows.items() if r["state"] in {"done", "negative"}}
             active = {key for key, r in rows.items() if r["state"] == "active"}
             # Open receipts and prior holds remain binding even after a partial restore.
             issued, open_attempts = Counter(), set()
-            for task, ended in db.execute("SELECT task,ended FROM attempts"):
+            history = list(db.execute(
+                "SELECT task,number,ended,outcome,detail FROM attempts ORDER BY ended,rowid"
+            ))
+            for attempt in history:
+                task = attempt["task"]
                 issued[task] += 1
-                if ended is None:
+                if attempt["ended"] is None:
                     if task in open_attempts:
                         raise ValueError(f"multiple open attempts for {task}")
                     open_attempts.add(task)
@@ -423,21 +540,21 @@ class Queue:
             remaining = min(count, LIMIT - len(active))
             if remaining <= 0:
                 return []
-            held = set()
-            if db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_holds'"
-            ).fetchone():
-                held = {r[0] for r in db.execute("SELECT task FROM task_holds")}
             members = self._memberships(db)
-            # Wait for every member. A terminal technical failure must not
-            # strand an available report. Never substitute a failed report,
-            # clear a block, or release work on a restricted group.
-            waiting = {src for key, src in members.items()
-                       if key in active or key in held or key not in rows
-                       or rows[key]["state"] not in {"done", "negative", "failed"}}
-            completed -= {key for key, src in members.items() if src in waiting}
-            unavailable = active | held | members.keys()
-            result = []
+            states = self._dependency_states(db, rows.values(), history)
+            restricted = set(self._dependency_blocks(db, states, members))
+            usable = REPORTED | {"active", "queued", "failed"}
+            stopped = {src for key, src in members.items() if states.get(key) not in usable}
+            restricted.update(key for key, src in members.items() if src in stopped)
+            # Claim order breaks ties between reports completed in the same second.
+            available = {}
+            for attempt in history:
+                key = attempt["task"]
+                if (key in members and key not in restricted and states[key] in REPORTED
+                        and rows[key]["attempts"] == attempt["number"]):
+                    available.setdefault(members[key], []).append(key)
+            unavailable = active | restricted | members.keys()
+            result, receipts = [], []
             for key, row in rows.items():
                 if job_id is not None and key != job_id:
                     continue
@@ -460,18 +577,36 @@ class Queue:
                     if job_id is not None:
                         raise ValueError("use claim-group --id with the original task ID")
                     continue
-                if not set(spec["after"]) <= completed:
+                choices = self._dependencies(spec, members, states, restricted, available)
+                if choices is None:
                     continue
                 if group and len(groups[role]) > remaining:
                     return []
-                files = self._inputs(db, spec)
                 specs = [spec]
                 if group:
                     specs = self._group_specs(db, spec, rows, unavailable | issued.keys())
+                    if not specs:
+                        return []
+                files, dependencies = self._inputs(spec, choices, rows)
                 for member in specs:
-                    result.append(self._reserve(db, ledger, member, prior + 1, files))
+                    item = self._reserve(db, ledger, member, prior + 1, files)
+                    result.append(item)
+                    receipts.extend(
+                        (item["ticket"], dep, rows[dep]["attempts"], rows[dep]["report_hash"])
+                        for dep in dependencies
+                    )
                 if job_id is not None or len(result) == remaining:
                     break
+            if receipts:
+                # Older tickets predate this record. Never infer their inputs
+                # from reports that may have arrived after the original claim.
+                db.execute("""CREATE TABLE IF NOT EXISTS dependency_reports(
+                    ticket TEXT NOT NULL REFERENCES attempts(ticket),
+                    source TEXT NOT NULL, source_attempt INTEGER NOT NULL, report_hash TEXT NOT NULL,
+                    PRIMARY KEY(ticket, source),
+                    FOREIGN KEY(source, source_attempt) REFERENCES attempts(task, number)
+                )""")
+                db.executemany("INSERT INTO dependency_reports VALUES(?,?,?,?)", receipts)
             # Preflight all paths and receipts before touching any output directories.
             for item in result:
                 folder = Path(item["directory"])
@@ -480,20 +615,26 @@ class Queue:
                     raise ValueError(f"refusing to overwrite nonempty {folder}")
             return result
 
-    def _inputs(self, db, spec):
-        files = []
+    def _inputs(self, spec, choices, rows):
+        files, selected = [], []
         for relative, hashed in spec["inputs"].items():
             file = _input(self.root, relative)
             if digest(file) != hashed:
                 raise ValueError(f"staged input changed: {relative}")
             files.append(file)
-        for dep in spec["after"]:
-            old = db.execute("SELECT attempts,report_hash FROM tasks WHERE id=?", (dep,)).fetchone()
-            parent = inside(self.root, f"experiments/{dep}/{old['attempts']}/report.md")
-            if digest(parent) != old["report_hash"]:
-                raise ValueError(f"dependency changed: {dep}")
-            files.append(parent)
-        return files
+        # Only an unnamed substitute has alternatives. A changed named
+        # report or staged file always invalidates the claim.
+        for candidates in choices:
+            for dep in candidates:
+                old = rows[dep]
+                parent = inside(self.root, f"experiments/{dep}/{old['attempts']}/report.md")
+                if parent.is_file() and digest(parent) == old["report_hash"]:
+                    files.append(parent)
+                    selected.append(dep)
+                    break
+            else:
+                raise ValueError(f"dependency changed: {', '.join(candidates)}")
+        return list(dict.fromkeys(files)), selected
 
     def _reserve(self, db, ledger, spec, number, files):
         job = spec["id"]
@@ -648,28 +789,47 @@ class Queue:
             ]
             members = self._memberships(db)
             by_id = {job["id"]: job for job in jobs}
-            states = {job["id"]: job["state"] for job in jobs}
+            history = [dict(r) for r in db.execute("SELECT * FROM attempts ORDER BY rowid")]
+            states = self._dependency_states(db, jobs, history)
+            blocks = self._dependency_blocks(db, states, members)
             problems = {}
             for key, source in members.items():
-                if states.get(key) in {"blocked", "held", "failed"}:
-                    problems.setdefault(source, {})[key] = states[key]
+                if states.get(key) not in REPORTED:
+                    problems.setdefault(source, {})[key] = states.get(key, "missing")
             for job in jobs:
                 source = members.get(job["id"])
                 if source:
                     job["group_id"] = source
                     if source in problems:
                         job["group_gaps"] = problems[source]
-            for key, deps in db.execute("SELECT id,json_extract(spec,'$.after') FROM tasks WHERE state='queued'"):
-                missing = {}
+            for key, deps in db.execute("SELECT id,json_extract(spec,'$.after') FROM tasks"):
+                job = by_id[key]
+                missing = {origin: reason for origin, reason in blocks.get(key, {}).items()
+                           if members.get(origin, origin) != members.get(key, key)}
                 for dep in json.loads(deps or "[]"):
-                    if dep not in members:
-                        continue
-                    if states.get(dep) in {"blocked", "held", "failed"}:
-                        missing[dep] = states[dep]
-                    missing.update({k: v for k, v in problems.get(members.get(dep), {}).items()
-                                    if v in {"blocked", "held"}})
+                    missing.update(problems.get(members.get(dep), {}))
+                    if dep in members or dep not in blocks.get(dep, {}):
+                        missing.update(blocks.get(dep, {}))
                 if missing:
-                    by_id[key]["dependency_gaps"] = missing
+                    job["dependency_gaps"] = missing
+                if job["state"] == "queued" and job["attempts"] and key in blocks:
+                    job["retry_blocked"] = blocks[key]
+            for attempt in history:
+                key = attempt["task"]
+                if attempt["ended"] is None and key in blocks:
+                    by_id[key]["interrupt_required"] = True
+                    attempt["interrupt_required"] = True
+                    attempt["dependency_blocks"] = blocks[key]
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dependency_reports'"
+            ).fetchone():
+                for row in db.execute("""SELECT a.task, a.number AS attempt,
+                        d.source, d.source_attempt, d.report_hash
+                        FROM dependency_reports d JOIN attempts a ON a.ticket=d.ticket
+                        ORDER BY a.rowid,d.rowid"""):
+                    receipt = dict(row)
+                    child = by_id[receipt.pop("task")]
+                    child.setdefault("dependency_reports", []).append(receipt)
             held = {j["id"]: j for j in jobs if j["state"] == "held"}
             if held and db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_holds'"
@@ -677,7 +837,6 @@ class Queue:
                 for task, reason, held_at in db.execute("SELECT task,reason,held_at FROM task_holds"):
                     if task in held:
                         held[task].update(hold_reason=reason, held_at=held_at)
-            history = [dict(r) for r in db.execute("SELECT * FROM attempts ORDER BY rowid")]
             last = db.execute("SELECT value FROM meta WHERE key='last_report'").fetchone()
             return {
                 "revision": _meta(db, "revision"),

@@ -19,8 +19,8 @@ PIN = "input_versions_v5_sha256"
 EXTERNAL = "../../AGENTS.md"
 
 
-POLICY = "checkpoints/policy-v6.sha256"
-POLICY_PIN = "policy_v6_sha256"
+POLICY = "checkpoints/policy-v7.sha256"
+POLICY_PIN = "policy_v7_sha256"
 
 
 def check_live(root, meta):
@@ -39,15 +39,16 @@ def init_policy(root):
     with queue._transaction(write=True) as db:
         meta = dict(db.execute("SELECT key,value FROM meta"))
         check_live(root, meta)
-        script = "checkpoints/audit-policy-v6.py"
+        script = "checkpoints/audit-policy-v7.py"
         if inside(root, script).read_bytes() != Path(__file__).read_bytes():
             raise ValueError("installed audit script differs")
         names = ["AGENTS.md", "config/profile.json", script]
         previous = snapshots(root, meta)
         if previous:
             predecessor = "checkpoints/" + list(previous)[-1]
-            if predecessor.endswith("policy-v5.sha256"):
-                if meta.get("policy_v5_sha256") != digest(inside(root, predecessor)):
+            if predecessor.endswith(("policy-v5.sha256", "policy-v6.sha256")):
+                key = "policy_v6_sha256" if predecessor.endswith("policy-v6.sha256") else "policy_v5_sha256"
+                if meta.get(key) != digest(inside(root, predecessor)):
                     raise ValueError("prior policy manifest changed")
             names.append(predecessor)
             archive = previous.get("policy-v5.sha256")
@@ -77,7 +78,7 @@ def init_policy(root):
 
 def snapshots(root, meta):
     names = {1: "inputs.sha256", 2: "policy72.sha256", 3: "policy-v3.sha256", 4: "policy-v4.sha256",
-             5: "policy-v5.sha256"}
+             5: "policy-v5.sha256", 6: "policy-v6.sha256"}
     revisions = [(i, meta[f"v{i}_revision"]) for i in names if f"v{i}_revision" in meta]
     following = [rev for _, rev in revisions[1:]] + [meta["revision"]]
     return {names[i]: root / "checkpoints" / f"policy-{old[:12]}-{new[:12]}"
@@ -192,7 +193,7 @@ def audit(root, *, pin=None):
         meta = dict(db.execute("SELECT key,value FROM meta"))
         check_live(root, meta)
         if not matches(inside(root, POLICY), meta.get(POLICY_PIN)):
-            raise ValueError("missing or changed policy-v6.sha256")
+            raise ValueError("missing or changed policy-v7.sha256")
         registered = meta.get(PIN)
         if pin is not None and registered not in (None, pin):
             raise ValueError("existing history cannot be replaced")
@@ -213,7 +214,7 @@ def audit(root, *, pin=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--init-policy", action="store_true", help="seal a reviewed v6 installation")
+    mode.add_argument("--init-policy", action="store_true", help="seal a reviewed v7 installation")
     mode.add_argument("--pin-reviewed", metavar="SHA256", help="one-time registration of reviewed historical inputs")
     args = parser.parse_args()
     if args.init_policy:

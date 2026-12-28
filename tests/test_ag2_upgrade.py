@@ -180,6 +180,26 @@ class UpgradeTests(unittest.TestCase):
             upgrade(self.root, OLD, NEW, PRIOR, live=True)
         self.assertEqual(self.jobs.status(), self.before)
 
+    def test_v6_migration_keeps_history_and_requires_prior_seal(self):
+        old = {**profile(), "schema": 6}
+        self.install_profile(json.dumps(old).encode())
+        before = self.contents()
+        host = self.root.parents[1] / "AGENTS.md"
+        host.write_text("pinned host")
+        manifest = self.root / "checkpoints/policy-v6.sha256"
+        manifest.write_text(f"{digest(host)}  ../../AGENTS.md\n{digest(self.guide)}  AGENTS.md\n")
+        with self.jobs._transaction(write=True) as db:
+            db.execute("INSERT INTO meta VALUES('policy_v6_sha256', ?)", (digest(manifest),))
+        host.write_text("unreviewed")
+        with self.assertRaisesRegex(ValueError, "altered v6 policy"):
+            self.migrate(live=True)
+        host.write_text("pinned host")
+        self.assertTrue(self.migrate(live=True)["changed"])
+        self.assertEqual(self.contents()["meta"]["v6_revision"], OLD)
+        for key in ("tasks", "attempts"):
+            self.assertEqual(before[key], self.contents()[key])
+        self.assertFalse(self.migrate(live=True)["changed"])
+
     def test_v5_guide_references_outside_inputs_without_a_correction(self):
         self.install_profile(json.dumps(v5_profile()).encode())
         host = self.root.parents[1] / "AGENTS.md"
@@ -277,7 +297,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(self.guide.read_bytes(), self.new_guide)
         self.assertEqual(self.cfg.read_bytes(), self.new_profile)
         current = json.loads(self.new_profile)
-        self.assertEqual(current.pop("schema"), 6)
+        self.assertEqual(current.pop("schema"), 7)
         self.assertCountEqual(
             current.pop("contribution_tracks"),
             ["discovery", "model", "method", "interpretation", "resource"],

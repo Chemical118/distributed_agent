@@ -25,6 +25,7 @@ from ag2_research.policy import (
     profile,
     route,
     v5_profile,
+    v6_profile,
 )
 from ag2_research.queue import Queue, initialize
 from ag2_research.start import initial_tasks
@@ -174,7 +175,8 @@ class QueueTests(unittest.TestCase):
     def test_route_and_profile_for_every_role(self):
         self.assertEqual(set(ROLES), set(BASE_ROUTES))
         config = profile()
-        self.assertEqual(config["schema"], 6)
+        self.assertEqual(config["schema"], 7)
+        self.assertEqual(v6_profile(), dict(config, schema=6))
         self.assertEqual(config["parallel_limit"], 16)
         self.assertNotIn("pool", json.dumps(config))
         self.assertNotIn("minimum", json.dumps(config))
@@ -648,8 +650,12 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(Queue(self.root).claim(16), [])
         self.assertEqual({f["outcome"] for f in self.queue.status()["failures"]}, {"blocked"})
 
-    def test_migrated_v5_seed_ids_preserved(self):
-        self.queue.add([spec("cross-context", "hypothesis")])
-        with self.queue._transaction(write=True) as db:
-            db.execute("INSERT INTO meta VALUES('v5_revision','previous')")
-        self.assertEqual(self.queue.historic_seed_ids(), {"cross-context"})
+    def test_migrated_seed_ids_preserved(self):
+        for revision in ("v5_revision", "v6_revision"):
+            with self.subTest(revision=revision):
+                queue = self.new_queue()
+                queue.add([spec("cross-context", "hypothesis")])
+                self.assertEqual(queue.historic_seed_ids(), set())
+                with queue._transaction(write=True) as db:
+                    db.execute("INSERT INTO meta VALUES(?, 'previous')", (revision,))
+                self.assertEqual(queue.historic_seed_ids(), {"cross-context"})

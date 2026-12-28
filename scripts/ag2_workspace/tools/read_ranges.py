@@ -127,6 +127,8 @@ def batch(args, doc, parts, verified):
                 log.add(omitted, part, n)
                 omitted_runs += len(omitted[part]) - before
 
+        # The digest check drained this selected part even for a bounded search.
+        request.setdefault("part_lines", {})[part] = n
         log.add(request["requested"], part, start, end if end is not None else n)
         if args.cmd in ("show", "find"):
             if end is not None and end > n:
@@ -146,6 +148,7 @@ def deliver(args, doc, ledger, stream):
     _, _, verified = ledger.coverage(doc.version)
     request, records = batch(args, doc, parts, verified)
     seq = ledger.begin(doc.version, request)
+    request.pop("part_lines", None)  # Keep extract lengths in the private ledger only.
     returned = {}
     interrupted = True
     try:

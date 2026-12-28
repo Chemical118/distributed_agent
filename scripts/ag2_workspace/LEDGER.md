@@ -22,7 +22,7 @@ python -I -B "$ledger" status "$session"
 python -I -B "$ledger" find "$session" CAGE
 ```
 
-매시 51분 KST에 갱신한다. `latest.md`는 직전 12시간이다. `reports/YYYYMMDD-HHMM.md`는 04시 50분과 16시 50분을 경계로 끝난 직전 구간을 최초 생성 시 고정한다. 명시된 시작을 포함하고 끝은 제외한다. 색인 시점의 누적 자료 수와 구간 통계를 구분한다. 첫 색인에서 과거 자료를 신규 성과로 세지 않는다. 나중에 들어온 정정은 근거를 다음 요약에 덧붙인다. 장시간 꺼져 있었다면 이전 구간 누락도 명시한다. 기존 12시간 메인 요약과 분산 진행 보고, 6시간 교환, 자정 심사를 그대로 유지한다.
+매시 51분 KST에 갱신한다. `latest.md`는 직전 12시간이다. `reports/YYYYMMDD-HHMM.md`는 04시 50분과 16시 50분을 경계로 끝난 직전 구간을 최초 생성 시 고정한다. 명시된 시작을 포함하고 끝은 제외한다. 색인 시점의 누적 자료 수와 구간 통계를 구분한다. 첫 색인에서 과거 자료를 신규 성과로 세지 않는다. 마감 후 접수한 판단·사용량·역할 재분류가 해당 구간을 바꾸면 같은 디렉터리에 .r001.md, .r002.md 순으로 정정본을 추가한다. 구형 v6 보고서는 v7 최초 실행 때 한 번 재집계한다. reports/INDEX.md에서 구간마다 가장 최근 판본을 선택한다. 원본과 정정본을 합산하지 않는다. 누적 자료 수나 읽기 진척이 바뀐 것만으로는 정정본이 생기지 않는다. 다음 요약에는 관련 정정과 근거를 포함한다. 장시간 꺼져 있었다면 이전 구간 누락도 명시한다. 기존 12시간 메인 요약과 분산 진행 보고, 6시간 교환, 자정 심사를 그대로 유지한다.
 
 자동 선택은 목표 본문이 프로젝트 이름과 공백으로 시작하는 유일한 활성 메인을 기준으로 한다. 모호하면 중지하며, 비활성 상태에서는 이미 확인한 메인만 사용할 수 있다. 수동 갱신은 호스트에서 `python -I -B "$ledger" sync "$session"`으로 한다. 분산 메인에서 호스트 로그를 열 수 없으면 사용자 단위에 수집을 맡긴다. 통계용 DB, 임시 파일, 사용자 로그, 과제 ID와 보고서는 커밋하지 않는다.
 
@@ -49,11 +49,39 @@ python -I -B "$ledger" decision "$session" receipt.json
   "data_type": "observational", "result": "negative", "validation": "verified",
   "ag2_comparison": true, "human": true, "independent": false,
   "source_count": 1, "trained": false, "late_error": false,
+  "activities": ["observation_analysis", "comparison"],
   "locator": "example/decision.md", "sha256": "replace-with-the-file-digest"
 }
 ```
 
 `id`는 판단마다 고유하고 `topic`은 색인된 주제나 과제 ID다. 같은 질문의 병렬 의견은 원본 ID에 한 번만 기록한다. 결과는 advance, negative, hold, stop 중 하나다. 잠정 보류는 local로 남길 수 있고, 결론은 독립 검산 후 verified로 기록한다. 독립성은 원천·기증자와 AG2 학습 자료 중복 검토를 통과한 외부 실측 검증에만 표시한다. 단순 수신이나 모델 설계에 trained를 표시하지 않는다. source_count는 동일 원천을 합친 실사용 수다. 독립 검토자가 놓친 오류가 뒤늦게 확인되면 late_error에 반영하고 다음 판단에서 영향 범위를 설명한다. 사람 실측 AG2 비교는 검산을 마친 고유 주제 수다. 과거에 판단 기록이 없다면 비교 기준은 미상이다.
+
+## 입력 분류와 실제 활동
+
+과제의 data_type은 최초 입력을 기술한다. 판단의 data_type은 판단이 근거로 삼은 자료다. 실제 수행한 활동은 판단 JSON의 선택 필드 activities에 문자열 배열로 적는다. 근거 문서와 체크섬이 일치하는 기록만 집계한다. 기록이 없을 때 추정값을 채우지 않는다.
+
+| 값 | 근거 |
+|---|---|
+| literature_review | 확인한 논문·원문 범위 |
+| db_search | 조사한 보관소·등록 자료 |
+| download | 실제 수신과 판본 확인 |
+| observation_analysis | 사람 또는 기타 실측값을 분석한 산출물 |
+| ag2_prediction_analysis | AG2 예측값에 대한 직접 연산 |
+| comparison | AG2 비교 결과와 대조 조건 |
+| model_training | 실제 학습 실행과 평가 |
+| external_validation | 독립적 외부 검증과 중복 점검 |
+
+기존 판단의 ag2_comparison, trained, independent도 각각 반영한다. 같은 판단 ID에서 활동을 바꾸지 않는다. 근거 파일이 바뀌거나 사라지면 원래 판단을 보존하고 근거 변경·유실 항목에 표시한다. 주제별 단계는 한 구간에서 한 번만 세며 단계별 건수를 합산하지 않는다. 단순한 자료 등록과 문헌 인용은 관측값 분석으로 세지 않는다. 문헌 열람 통계는 누적 수신 범위로서 12시간 판단 수와 구분한다. reader_metrics와 reader_parts에 문서 판본별 확인·중복·미확인 범위를 집계한다. 예전 요청의 길이를 알 수 없으면 미상으로 표시한다.
+
+분산의 task_groups에서 원본 ID를 복원한다. 구형 수동 쌍은 과제 ID 외의 명세가 일치할 때만 합친다. usage_original_model은 원본과 모델별 소비량, usage_task_cost는 개별 과제별 시도 횟수와 비용을 제공한다. 메인과 귀속 불가 사용량은 전체 표에 남긴다. 질문 수는 확인된 동일 문구를 하나로 합친 참고치다.
+
+## 분산 연구의 전 기간 점검
+
+분산 폴더에서 다음 명령을 사용한다. 저장 옵션은 해당 세션의 비공개 원장에 요약과 점검 목록만 기록한다.
+
+    python -I -B ../../distributed_agent/scripts/ag2_workspace/history_review.py --save
+
+각 원본의 현재 상태와 전체 시도의 결과를 따로 대조한다. 정상 완료·음성·완료한 대체 호출·이미 사용된 병렬 결과는 재실행하지 않는다. technical_review는 기술 오류의 원인과 현재 가치, 중복·후속 판단과 이전 권한을 먼저 확인한다. partial은 독립적으로 사용할 수 있는 기존 결과를 검토한다. 제한·보류·미확정은 자동 재개하지 않는다. 이 점검기는 작업을 배정하거나 과거 기록을 수정하지 않는다.
 
 ## 해석
 

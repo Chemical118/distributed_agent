@@ -45,14 +45,22 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(code, 0, err.getvalue())
         return json.loads(out.getvalue())
 
-    def finish(self, claim):
+    def finish(self, claim, disposition="negative", report="Mock report"):
         folder = Path(claim["directory"])
         self.queue.bind(claim["ticket"], "agent-" + claim["id"])
-        (folder / "report.md").write_text("Mock report")
+        (folder / "report.md").write_text(report)
         (folder / "result.json").write_text(json.dumps(
-            dict(disposition="negative", summary="No difference.", sources=["fixture row 1"])
+            dict(disposition=disposition, summary="No difference.", sources=["fixture row 1"])
         ))
         self.queue.complete(claim["ticket"])
+
+    def jobs(self):
+        return {j["id"]: j for j in Queue(self.root).status()["jobs"]}
+
+    def check_inputs(self, claim, *reports):
+        message = claim["spawn"]["message"]
+        inputs, _ = json.JSONDecoder().raw_decode(message.split("Inputs: ", 1)[1])
+        self.assertCountEqual(inputs, [r["directory"] + "/report.md" for r in reports])
 
     def test_v6_seed_fits_as_ten_individuals_and_two_trios(self):
         self.queue.record_order(V6)
@@ -113,14 +121,17 @@ class GroupTests(unittest.TestCase):
         status = self.cli("status")
         self.assertEqual([j["id"] for j in status["jobs"] if j.get("group_id") == "work"], ids)
         self.assertEqual([a["ticket"] for a in status["active"]], [p["ticket"] for p in packets])
+        self.assertEqual(self.cli("claim", "--id", "child"), [])
         self.finish(packets[0])
         self.assertEqual(self.cli("claim-group", "--id", "work"), [])
+        (child,) = self.cli("claim", "--id", "child")
+        self.check_inputs(child, packets[0])
+        self.assertEqual([a["ticket"] for a in self.cli("status")["active"]],
+                         [item["ticket"] for item in [*packets[1:], child]])
         for peer in packets[1:]:
             self.assertEqual(self.cli("claim", "--id", "child"), [])
             self.finish(peer)
-        (child,) = self.cli("claim", "--id", "child")
-        self.assertIn(packets[0]["directory"] + "/report.md", child["spawn"]["message"])
-        self.assertNotIn(packets[1]["directory"], child["spawn"]["message"])
+        self.assertEqual(self.queue.status()["counts"], {"negative": 4, "active": 1})
 
     def test_all_five_groups_are_independent_and_terminal_after_any_failure(self):
         self.queue.record_order(V6)
@@ -215,24 +226,260 @@ class GroupTests(unittest.TestCase):
         self.queue.add([job("base"), job("ready", "analysis", after=["base"])])
         base, peer, third = self.queue.claim_group("base")
         self.queue.add([job("missing", "analysis", after=["parallel-fable-base"])])
-        self.finish(base)
         self.queue.fail(third["ticket"], "timeout", "transient outage")
         self.assertEqual(self.queue.claim(16), [])
+        self.finish(base)
+        self.assertEqual(self.queue.status()["counts"], {"negative": 1, "queued": 2, "active": 1, "failed": 1})
+        children = self.queue.claim(16)
+        self.assertEqual([x["id"] for x in children], ["ready", "missing"])
+        for child in children:
+            self.check_inputs(child, base)
+            self.assertEqual(self.jobs()[child["id"]]["dependency_gaps"],
+                             {peer["id"]: "active", third["id"]: "failed"})
         self.finish(peer)
-        self.assertEqual([x["id"] for x in self.queue.claim(16)], ["ready"])
-        status = {j["id"]: j for j in self.queue.status()["jobs"]}
+        self.assertEqual(self.queue.claim(16), [])
+        status = self.jobs()
         self.assertEqual(status["base"]["group_gaps"], {"parallel-fable-base": "failed"})
         self.assertEqual(status["missing"]["dependency_gaps"], {"parallel-fable-base": "failed"})
+
+    def test_substituted_peer_is_recorded_per_attempt_after_restart(self):
+        self.queue.record_order(V6)
+        child = job("child", "analysis", after=["base"])
+        self.queue.add([job("base"), child])
+        base, peer, third = self.queue.claim_group("base")
+        self.finish(peer, "report", "early")
+        self.assertEqual(self.jobs()["child"]["state"], "queued")
+        first, = Queue(self.root).claim()
+        self.check_inputs(first, peer)
+        receipt = dict(attempt=1, source=peer["id"], source_attempt=1,
+                       report_hash=hashlib.sha256(b"early").hexdigest())
+        self.assertEqual(self.jobs()["child"]["dependency_reports"], [receipt])
+        self.finish(base, "report", "late")
+        self.finish(third)
+        self.assertNotIn("dependency_gaps", self.jobs()["child"])
+        self.assertEqual(self.jobs()["child"]["dependency_reports"], [receipt])
+        self.assertEqual(self.queue.add([child])["added"], [])
+        self.queue.fail(first["ticket"], "failed", "transient outage")
+        self.assertEqual(self.queue.status()["active"], [])
+        retry, = Queue(self.root).claim()
+        self.check_inputs(retry, base)
+        self.finish(retry)
+        self.assertEqual(self.jobs()["child"]["dependency_reports"], [
+            receipt, dict(attempt=2, source="base", source_attempt=1,
+                          report_hash=hashlib.sha256(b"late").hexdigest()),
+        ])
+
+    def test_all_available_named_members_once_including_duplicate_staged_paths(self):
+        self.queue.record_order(V6)
+        self.queue.add([job("base")])
+        base, peer, third = self.queue.claim_group("base")
+        self.finish(base)
+        self.finish(peer, "report")
+        pair = [peer["id"], third["id"]]
+        self.queue.add([
+            job("all", "reading", after=["base", *pair], inputs=["experiments/base/1/report.md"]),
+            job("pair", "reading", after=pair),
+            job("verify", "verification", after=pair),
+        ])
+        both, one = self.queue.claim(16)
+        self.check_inputs(both, base, peer)
+        self.check_inputs(one, peer)
+        self.assertEqual([r["source"] for r in self.jobs()["all"]["dependency_reports"]],
+                         ["base", peer["id"]])
+        self.assertEqual(self.queue.claim(job_id="verify"), [])
+        self.finish(third)
+        verification, = self.queue.claim()
+        self.check_inputs(verification, peer, third)
+
+    def test_technical_failure_uses_first_peer_for_each_child_in_explicit_group(self):
+        self.queue.record_order(V6)
+        self.queue.add([job("base"), job("second", "methods"), job("plain", "analysis")])
+        base, peer, third = self.queue.claim_group("base")
+        other, alternate = self.queue.claim_group("second")
+        self.queue.add([
+            job("next", "synthesis", after=["base", "second", alternate["id"], "plain"]),
+            job("verify", "verification", after=["base"]),
+        ])
+        self.queue.fail(base["ticket"], "failed", "서버 접근 불가 503")
+        with patch("ag2_research.queue._now", return_value=100):
+            self.finish(third)
+        with patch("ag2_research.queue._now", return_value=200):
+            self.finish(peer)
+        self.assertEqual(self.queue.claim_group("next"), [])
+        self.finish(other)
+        self.assertEqual(self.queue.claim_group("next"), [])
+        plain, = self.queue.claim(16)
+        self.finish(plain)
+        self.assertEqual(self.queue.claim(16), [])
+        children = Queue(self.root).claim_group("next")
+        self.assertEqual(len(children), 3)
+        jobs = self.jobs()
+        for child in children:
+            self.check_inputs(child, third, other, plain)
+            self.assertCountEqual([r["source"] for r in jobs[child["id"]]["dependency_reports"]],
+                                  [third["id"], other["id"], plain["id"]])
+        self.assertEqual(jobs[alternate["id"]]["state"], "active")
+        self.assertEqual(jobs["verify"]["state"], "queued")
+        self.assertEqual(self.queue.claim_group("base"), [])
+
+    def test_legacy_manual_pair_does_not_supply_a_substitute(self):
+        self.queue.record_order(V5)
+        self.queue.add([job("base"), job("parallel-opus-base"), job("child", "analysis", after=["base"])])
+        base, peer = self.queue.claim(16)
+        self.finish(peer)
+        self.queue.record_order(V6)
+        self.assertEqual(self.queue.claim(16), [])
+        self.queue.fail(base["ticket"], "failed", "outage")
+        self.assertEqual(self.queue.claim(16), [])
 
     def test_restriction_or_hold_still_blocks_group_dependency(self):
         self.queue.record_order(V6)
         self.queue.add([job("base", "methods"), job("wait", "analysis", after=["base"])])
         base, peer = self.queue.claim_group("base")
         self.finish(base)
+        self.queue.add([job("from-peer", "synthesis", after=[peer["id"]]),
+                        job("pinned", "reading", inputs=["experiments/base/1/report.md"])])
         self.queue.fail(peer["ticket"], "blocked", "access")
+        (Path(base["directory"]) / "report.md").write_text("must not be read")
         self.assertEqual(self.queue.claim(16), [])
-        status = {j["id"]: j for j in self.queue.status()["jobs"]}
-        self.assertEqual(status["wait"]["dependency_gaps"], {"parallel-opus-base": "blocked"})
+        self.assertEqual(self.queue.claim_group("from-peer"), [])
+        with self.queue._transaction(write=True) as db:
+            db.execute("UPDATE tasks SET state='failed' WHERE id=?", (peer["id"],))
+        self.assertEqual(Queue(self.root).claim(16), [])
+        self.assertEqual(self.queue.claim_group("from-peer"), [])
+        self.assertEqual(self.jobs()["wait"]["dependency_gaps"], {peer["id"]: "blocked"})
+
+    def test_late_block_follows_reports_staged_files_groups_and_pending_retries(self):
+        self.queue.record_order(V6)
+        self.queue.add([job("start", "methods"), job("child", "analysis", after=["start"]),
+                        job("retry", "reading", after=["start"])])
+        base, peer = self.queue.claim_group("start")
+        self.finish(peer)
+        child, retry = self.queue.claim(16)
+        self.finish(child, "report")
+        self.queue.fail(retry["ticket"], "timeout", "provider timeout")
+        self.queue.add([
+            job("middle", "methods", inputs=["experiments/child/1/report.md"]),
+            job("via-after", "analysis", after=["child"]),
+            job("via-file", "analysis", inputs=["experiments/child/1/report.md"]),
+            job("unrelated", "reading"),
+        ])
+        middle, active = self.queue.claim_group("middle")
+        self.finish(middle)
+        self.queue.add([job("last", "reading", after=["middle"]),
+                        job("final", "hypothesis", inputs=["experiments/middle/1/report.md"])])
+        self.queue.fail(base["ticket"], "access", "server denied access")
+        resumed = Queue(self.root)
+        before = resumed.records()
+        status = resumed.status()
+        jobs = {j["id"]: j for j in status["jobs"]}
+        for key in ("child", "middle", "via-file", "via-after", "last", "final", active["id"]):
+            self.assertEqual(jobs[key]["dependency_gaps"]["start"], "blocked")
+        self.assertEqual(jobs["retry"]["retry_blocked"], {"start": "blocked"})
+        self.assertTrue(jobs[active["id"]]["interrupt_required"])
+        ticket, = status["active"]
+        self.assertEqual(ticket["ticket"], active["ticket"])
+        self.assertTrue(ticket["interrupt_required"])
+        self.assertEqual(ticket["dependency_blocks"], {"start": "blocked"})
+        self.assertEqual(resumed.claim_group("final"), [])
+        self.assertEqual(resumed.claim(job_id="retry"), [])
+        self.assertEqual(resumed.records(), before)
+        self.assertEqual([item["id"] for item in resumed.claim(16)], ["unrelated"])
+        self.finish(active)
+        self.assertEqual(resumed.claim(16), [])
+
+    def test_late_hold_follows_staged_files_and_completed_report(self):
+        self.queue.record_order(V6)
+        self.queue.add([job("source", "reading")])
+        first, = self.queue.claim()
+        (Path(first["directory"]) / "partial.txt").write_text("fixture")
+        self.queue.fail(first["ticket"], "timeout", "mock")
+        self.queue.add([job("child", "reading", inputs=["experiments/source/1/partial.txt"]),
+                        job("grandchild", "reading", after=["child"])])
+        child, = self.queue.claim(job_id="child")
+        self.finish(child)
+        self.queue.hold(["source"], "restricted")
+        self.assertEqual(self.queue.claim(16), [])
+        self.assertEqual(self.jobs()["grandchild"]["dependency_gaps"], {"source": "held"})
+
+    def test_only_pending_retry_interprets_prior_failure_text(self):
+        self.queue.record_order(V6)
+        self.queue.add([job("old", "reading"), job("pending", "reading"),
+                        job("allowed", "analysis", after=["old"])])
+        for item in self.queue.claim(16):
+            self.queue.fail(item["ticket"], "failed", "temporary outage")
+        fallback, = self.queue.claim(job_id="old")
+        self.finish(fallback, "report")
+        with self.queue._transaction(write=True) as db:
+            db.execute("UPDATE attempts SET detail='access denied' WHERE number=1")
+        jobs = self.jobs()
+        self.assertEqual(jobs["pending"]["retry_blocked"], {"pending": "blocked"})
+        self.assertNotIn("dependency_gaps", jobs["allowed"])
+        allowed, = Queue(self.root).claim(16)
+        self.assertEqual(allowed["id"], "allowed")
+        self.check_inputs(allowed, fallback)
+
+    def test_hold_receipts_stop_substitution_and_keep_existing_children_held(self):
+        self.queue.record_order(V6)
+        self.queue.add([job("base", "methods"), job("waiting", "reading", after=["base"]),
+                        job("held", "reading", after=["base"])])
+        self.queue.hold(["held"], "preserve this hold")
+        base, peer = self.queue.claim_group("base")
+        self.finish(peer)
+        self.assertEqual(self.queue.claim(job_id="held"), [])
+        self.queue.fail(base["ticket"], "timeout", "outage")
+        # Simulate a partial restore with a hold receipt and stale task states.
+        with self.queue._transaction(write=True) as db:
+            db.execute("UPDATE tasks SET state='queued' WHERE id='base'")
+        self.queue.hold(["base"], "manual restriction")
+        with self.queue._transaction(write=True) as db:
+            db.execute("UPDATE tasks SET state='failed' WHERE id='base'")
+        before = self.queue.status()
+        self.assertEqual(Queue(self.root).claim(16), [])
+        self.assertEqual(self.queue.status(), before)
+        self.assertEqual(self.jobs()["waiting"]["dependency_gaps"], {"base": "held"})
+        self.assertEqual(self.jobs()["held"]["hold_reason"], "preserve this hold")
+
+    def test_held_group_peer_prevents_input_access_and_dispatch(self):
+        self.queue.record_order(V6)
+        source = self.root / "data/pinned"
+        source.write_text("original")
+        self.queue.add([job(name, "methods", inputs=["data/pinned"])
+                        for name in ("base", "parallel-opus-base")])
+        self.queue.hold(["parallel-opus-base"], "keep held")
+        source.write_text("changed")
+        before = self.queue.status()
+        self.assertEqual(self.queue.claim_group("base"), [])
+        self.assertEqual(self.queue.status(), before)
+
+    def test_hash_mismatch_can_only_skip_an_unnamed_alternative(self):
+        self.queue.record_order(V6)
+        self.queue.add([job("base"), job("child", after=["base"])])
+        base, peer, third = self.queue.claim_group("base")
+        self.finish(peer)
+        report = Path(peer["directory"]) / "report.md"
+        report.write_text("replaced")
+        before = self.queue.status()
+        with self.assertRaisesRegex(ValueError, "dependency changed: parallel-opus-base"):
+            self.queue.claim_group("child")
+        self.assertEqual(self.queue.status(), before)
+        self.assertFalse((self.root / "experiments/child").exists())
+        self.finish(third)
+        children = self.queue.claim_group("child")
+        self.assertEqual(len(children), 3)
+        status = self.jobs()
+        for child in children:
+            self.check_inputs(child, third)
+            self.assertEqual([r["source"] for r in status[child["id"]]["dependency_reports"]],
+                             [third["id"]])
+        self.queue.add([job("ok", "reading", after=[third["id"]]),
+                        job("both", "reading", after=[peer["id"], third["id"]])])
+        before = self.queue.status()
+        with self.assertRaisesRegex(ValueError, "dependency changed: parallel-opus-base"):
+            self.queue.claim(16)
+        self.assertEqual(self.queue.status(), before)
+        self.assertFalse((self.root / "experiments/ok").exists())
+        self.assertEqual(self.jobs()[base["id"]]["state"], "active")
 
     def test_cutover_surfaces_half_pairs_and_prior_restrictions_without_replaying(self):
         self.queue.record_order(V5)
@@ -257,11 +504,63 @@ class GroupTests(unittest.TestCase):
             ("failed", "자료 접근 제한", "blocked"),
             ("refused", "안전 정책", "blocked"),
             ("access", "permission denied writing cache/tmp", "blocked"),
+            ("access", "서버 접근 불가 503", "blocked"),
+            ("safety", "모델 이용 불가 529", "blocked"),
+            ("blocked", "이용 제한 429", "blocked"),
+            ("failed", "서버 접근 불가 503, 자료 접근 제한", "blocked"),
+            ("failed", "권한 없음, 모델 이용 불가 529", "blocked"),
+            ("refused", "이용 제한 429, 안전 정책 위반", "blocked"),
+            ("refused", "자료 이용 제한 429", "blocked"),
+            ("failed", "데이터 접근 불가 503", "blocked"),
+            ("failed", "생물안전상 거절, 서버 접근 불가 503", "blocked"),
+            ("failed", "biosafety restriction, 모델 이용 불가 529", "blocked"),
+            ("failed", "이용 제한 429, access denied", "blocked"),
+            ("refused", "서버 접근 불가 503, bio policy", "blocked"),
+            ("failed", "접근 권한 부족으로 서버 접근 불가 503", "blocked"),
+            ("failed", "안전상 이유로 모델 이용 불가 529", "blocked"),
+            ("refused", "HTTP 429 이용 제한, 동의 필요", "blocked"),
+            ("failed", "모델 이용 불가 403", "blocked"),
+            ("failed", "not a biosafety refusal, HTTP 529, access denied", "blocked"),
+            ("failed", "biological risk policy restriction, HTTP 503", "blocked"),
+            ("refused", "refused due to biological risk, HTTP 529", "blocked"),
+            ("failed", "timeout while scoring biological risk variants, safety refusal", "blocked"),
         )):
             name = f"test-{i}"
             self.queue.add([job(name, "survey")])
             packet, = self.queue.claim(job_id=name)
             self.assertEqual(self.queue.fail(packet["ticket"], cause, detail)["state"], expected)
+
+    def test_korean_outages_follow_only_the_approved_fallback(self):
+        self.queue.record_order(V6)
+        for i, (cause, detail) in enumerate((
+            ("failed", "서버 접근 불가 503"),
+            ("failed", "서버 접근 불가, 503"),
+            ("failed", "모델 이용 불가, 529 overloaded"),
+            ("failed", "이용 제한, 429 Retry-After 60"),
+            ("refused", "모델 이용 불가 529"),
+            ("failed", "이용 제한 429"),
+            ("refused", "서버 접근 불가 (HTTP 503)"),
+            ("failed", "API 이용 제한 429"),
+            ("failed", "HTTP 429 이용 제한"),
+            ("failed", "HTTP 503: 서버 접근 불가"),
+            ("failed", "not a biosafety refusal, HTTP 529"),
+            ("timeout", "timeout while scoring biological risk variants"),
+        )):
+            with self.subTest(detail=detail):
+                name = f"outage-{i}"
+                self.queue.add([job(name, "analysis")])
+                primary, = self.queue.claim()
+                self.assertEqual(primary["spawn"]["model"], OPUS)
+                self.assertEqual(self.queue.fail(primary["ticket"], cause, detail)["state"], "queued")
+                status = self.queue.status()
+                self.assertEqual(status["active"], [])
+                self.assertEqual(status["failures"][-1]["outcome"], cause)
+                self.assertEqual(status["failures"][-1]["detail"], detail)
+                fallback, = Queue(self.root).claim(job_id=name)
+                self.assertEqual(fallback["spawn"]["model"], ASTRA)
+                self.assertEqual(fallback["spawn"]["reasoning_effort"], "high")
+                self.assertEqual(self.queue.fail(fallback["ticket"], cause, detail)["state"], "failed")
+                self.assertEqual(self.queue.claim(16), [])
 
     def test_concurrent_claimers_reserve_at_most_one_whole_group_in_last_slots(self):
         self.queue.record_order(V6)

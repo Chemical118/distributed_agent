@@ -29,6 +29,18 @@ class WorkspaceTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(not result.returncode, success, result.stderr)
 
+    def test_dist_only_never_installs_shared_or_persistent_files(self):
+        folder = self.work / "research" / PROJECT / "checkpoints"
+        folder.mkdir(parents=True)
+        self.command(PKG / "install.py", "--dist-only")
+        self.command(PKG / "install.py", "--dist-only", "--check")
+        self.assertEqual({p.name for p in folder.iterdir()}, {"audit-policy-v8.py", "attach_reporter.py"})
+        self.assertEqual(list(self.work.iterdir()), [self.work / "research"])
+        self.assertFalse((self.home / ".config").exists())
+        (folder / "attach_reporter.py").write_text("local")
+        self.command(PKG / "install.py", "--dist-only", success=False)
+        self.assertEqual((folder / "attach_reporter.py").read_text(), "local")
+
     def test_install_preserves_local_data_and_separate_persistent_orders(self):
         self.assertEqual(len(TRACKS), 5)
         self.assertNotIn("priority_percent", profile())

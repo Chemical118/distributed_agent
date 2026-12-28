@@ -1,6 +1,7 @@
 """Offline and live policy upgrades preserve earlier work and active tickets."""
 
 import fcntl
+import hashlib
 import json
 import sqlite3
 import tempfile
@@ -8,6 +9,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from ag2_research.policy import FABLE, PROJECT, digest, profile, v5_profile
 from ag2_research.queue import Queue, initialize
@@ -32,6 +34,57 @@ def v3_profile():
         "priority_percent": {"discovery": 50, "atlas": 25, "explanation": 15, "model": 10},
         "roles": current["roles"],
     }
+
+
+class WheelTests(unittest.TestCase):
+    def test_stale_v7_guide_is_absent_from_rebuilt_wheel(self):
+        from setuptools import Distribution
+        from setuptools.config.pyprojecttoml import read_configuration
+
+        config = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        settings = read_configuration(config)["tool"]["setuptools"]
+        # Setuptools requires project-relative source paths. Keep all build
+        # products and metadata in a disposable fixture under the working directory.
+        with tempfile.TemporaryDirectory(dir=".") as tmp:
+            project = Path(tmp).resolve().relative_to(Path.cwd())
+            source = project / "src"
+            package = source / "ag2_research"
+            package.mkdir(parents=True)
+            (package / "__init__.py").touch()
+            (package / "coordinator.md").write_text("current")
+            (package / "session.md").write_text("previous")
+            sources = source / "distributed_agents.egg-info/SOURCES.txt"
+            sources.parent.mkdir()
+            sources.write_text(f"{package}/session.md\n")
+            build = project / "build"
+            for stage in (build / "lib", build / "bdist/wheel"):
+                stale = stage / "ag2_research/session.md"
+                stale.parent.mkdir(parents=True)
+                stale.write_text("obsolete")
+            for skip in (False, True):
+                dist = project / ("reused" if skip else "rebuilt")
+                staging = build / ("reuse-bdist" if skip else "bdist")
+                distribution = Distribution(dict(
+                    name="distributed_agents", version="0.0.0", script_name="setup.py",
+                    packages=["ag2_research"], package_dir={"": str(source)},
+                    cmdclass=settings.get("cmdclass", {}),
+                    include_package_data=settings["include-package-data"],
+                    package_data=settings["package-data"],
+                    exclude_package_data=settings.get("exclude-package-data", {}),
+                    options={
+                        "egg_info": dict(egg_base=str(source)),
+                        "build": dict(build_base=str(build)),
+                        "bdist": dict(bdist_base=str(staging), dist_dir=str(dist)),
+                        "bdist_wheel": dict(skip_build=skip),
+                    },
+                ))
+                distribution.run_command("bdist_wheel")
+                with ZipFile(next(dist.glob("*.whl"))) as wheel:
+                    self.assertEqual(wheel.read("ag2_research/coordinator.md"), b"current")
+                    self.assertNotIn("ag2_research/session.md", wheel.namelist())
+            self.assertEqual((build / "lib/ag2_research/session.md").read_text(), "obsolete")
+            self.assertEqual((package / "session.md").read_text(), "previous")
+            self.assertIn("scripts/smoke_wheel.py", sources.read_text().splitlines())
 
 
 class UpgradeTests(unittest.TestCase):
@@ -123,12 +176,8 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(self.guide.read_bytes(), PRIOR)
         self.assertEqual(self.cfg.read_bytes(), self.previous)
 
-    def test_refuses_local_edits_and_recovers_interrupted_rename(self):
+    def test_preserves_approved_guide_edits_and_recovers_interrupted_rename(self):
         self.guide.write_text("local edits")
-        with self.assertRaises(ValueError):
-            self.migrate()
-        self.assertEqual(self.guide.read_text(), "local edits")
-        self.guide.write_bytes(PRIOR)
 
         def fail_once(path, data):
             if path == self.cfg and data != self.previous:
@@ -140,9 +189,44 @@ class UpgradeTests(unittest.TestCase):
             self.assertRaises(OSError),
         ):
             self.migrate()
-        self.assertEqual(self.guide.read_bytes(), PRIOR)
+        self.assertEqual(self.guide.read_text(), "local edits")
         self.assertEqual(self.jobs.status(), self.before)
+        result = self.migrate()
+        self.assertTrue(result["changed"])
+        self.assertEqual((Path(result["backup"]) / "installed-guide.md").read_text(), "local edits")
+        self.assertIn("settle TICKET", self.guide.read_text())
+
+    def test_retry_preserves_edits_since_rollback_without_replacing_the_checkpoint(self):
+        self.guide.write_bytes(b"first local guide")
+        archive = self.root / "checkpoints" / f"policy-{OLD[:12]}-{NEW[:12]}"
+
+        def fail_config(path, data):
+            if path == self.cfg:
+                raise OSError("configuration rename failed")
+            _replace(path, data)
+
+        def rollback():
+            with (
+                patch("ag2_research.upgrade._replace", side_effect=fail_config),
+                self.assertRaisesRegex(OSError, "configuration rename"),
+            ):
+                self.migrate()
+
+        rollback()
+        snapshot = digest(archive / "jobs.sqlite3")
+        edits = [b"edited after rollback", b"edited again"]
+        self.guide.write_bytes(edits[0])
+        rollback()
+        self.assertEqual(self.guide.read_bytes(), edits[0])
+        self.guide.write_bytes(edits[1])
         self.assertTrue(self.migrate()["changed"])
+        self.assertEqual(self.guide.read_bytes(), self.new_guide)
+        self.assertEqual(digest(archive / "jobs.sqlite3"), snapshot)
+        self.assertEqual((archive / "AGENTS.md").read_bytes(), PRIOR)
+        self.assertEqual((archive / "installed-guide.md").read_bytes(), b"first local guide")
+        for contents in edits:
+            name = f"installed-guide-{hashlib.sha256(contents).hexdigest()}.md"
+            self.assertEqual((archive / name).read_bytes(), contents)
 
     def test_live_v2_preserves_existing_fable_and_retries_new_sonnet(self):
         previous = v3_profile()
@@ -179,6 +263,26 @@ class UpgradeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unchanged v2"):
             upgrade(self.root, OLD, NEW, PRIOR, live=True)
         self.assertEqual(self.jobs.status(), self.before)
+
+    def test_v6_missing_seal_fails_before_creating_an_archive(self):
+        self.install_profile(json.dumps({**profile(), "schema": 6}).encode())
+        manifest = self.root / "checkpoints/policy-v6.sha256"
+        for missing in ("both", "pin", "manifest"):
+            if missing == "pin":
+                manifest.write_text(f"{digest(self.guide)}  AGENTS.md\n")
+            if missing == "manifest":
+                with self.jobs._transaction(write=True) as db:
+                    db.execute("INSERT INTO meta VALUES('policy_v6_sha256', ?)", (digest(manifest),))
+                manifest.unlink()
+            before = self.contents()
+            for live in (False, True):
+                with self.subTest(missing=missing, live=live):
+                    with self.assertRaisesRegex(ValueError, "v6 policy seal"):
+                        self.migrate(live=live)
+                    self.assertEqual(self.contents(), before)
+                    self.assertEqual(self.guide.read_bytes(), PRIOR)
+                    self.assertEqual(self.cfg.read_bytes(), self.previous)
+                    self.assertFalse(any(manifest.parent.glob("policy-*-*")))
 
     def test_v6_migration_keeps_history_and_requires_prior_seal(self):
         old = {**profile(), "schema": 6}
@@ -349,20 +453,14 @@ class UpgradeTests(unittest.TestCase):
                 self.assertEqual(self.contents(), before)
         self.assertFalse(any((self.root / "checkpoints").iterdir()))
 
-    def test_v3_requires_exact_pinned_bytes_before_first_checkpoint(self):
+    def test_v3_requires_pinned_profile_before_first_checkpoint(self):
         self.install_profile(json.dumps(v3_profile()).encode())
         self.cfg.write_bytes(self.previous + b"\n")
         with self.assertRaises(ValueError):
             self.migrate(live=True)
         self.assertEqual(self.cfg.read_bytes(), self.previous + b"\n")
         self.cfg.write_bytes(self.previous)
-        for guide in (b"local instructions", self.new_guide):
-            self.guide.write_bytes(guide)
-            with self.assertRaises(ValueError):
-                self.migrate(live=True)
-            self.assertEqual(self.guide.read_bytes(), guide)
         self.assertFalse(any((self.root / "checkpoints").iterdir()))
-        self.guide.write_bytes(PRIOR)
         self.assertTrue(self.migrate()["changed"])
 
     def test_live_v3_rollback_holds_writer_lock_and_retry_keeps_later_work(self):

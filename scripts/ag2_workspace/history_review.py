@@ -1,8 +1,9 @@
 """Read the whole distributed queue and summarize possible follow-up work locally.
 
 No agent calls, task mutations or replay. Never copy prompts, error text or private
-agent identifiers to the output. The main reconciles only independent, eligible
-work against the original decision, holds, inputs and any newer analysis.
+agent identifiers to the output. Each review entry gives final queue states and
+refusal counts keyed by member task ID. A recorded delivery is unverified until
+the main checks its report and result against the original receipts.
 """
 from __future__ import annotations
 
@@ -13,7 +14,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import sqlite3
 import sys
 import tempfile
@@ -22,107 +22,139 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from usage_ledger import group_sources
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-from ag2_research.queue import _restricted
+from ag2_research import terminal
+from ag2_research.queue import DATA_REQUEST, RESTRICTIONS, RETRYABLE
 
 CLOSED = {"done", "negative"}
-RESTRICTION = re.compile(
-    r"\b(?:bio(?:logy|logical)?|safety|access denied|content[ -]?policy|restricted|unassigned|"
-    r"unauthorized|outside scope|no reissue)\b|안전|접근 제한|동의 필요|범위 밖", re.I)
-TECHNICAL = re.compile(
-    r"\b(?:[45]29|50[0234]|overloaded|quota|timeout|timed out|transport|disconnect|"
-    r"interrupted|no (?:complete |required )?(?:report|files?)|missing|without report|"
-    r"rate limit|closed)\b|중단|통신|파일 누락", re.I)
-LINKED = re.compile(r"^(?:closed on |main stopped|related |linked |paired |shutdown |"
-                    r"stopped for related|confirmed shutdown|동일 주제|연결된)", re.I)
+DELIVERED = {"report", "negative", "candidate"}
+KNOWN = DELIVERED | RETRYABLE | RESTRICTIONS | {"blocked", "unclassified", DATA_REQUEST}
 
 
-def verify(root, job):
-    directory = root / "experiments" / job["id"] / str(job["attempts"])
-    report, result = directory / "report.md", directory / "result.json"
-    try:
-        return (job["state"] in CLOSED and report.resolve() == report and result.resolve() == result
-                and hashlib.sha256(report.read_bytes()).hexdigest() == job["report_hash"]
-                and json.loads(result.read_bytes()) == json.loads(job["result"]))
-    except (OSError, TypeError, ValueError):
-        return False
+def _legacy_kind(root, agent):
+    # A native refusal is additional history. It never changes the original
+    # restriction or authorizes another attempt. Retain no native identifiers.
+    if not agent:
+        return "unissued"
+    kind = terminal.read_terminal(root, agent).kind
+    return kind if kind in {"refused", "service", "aborted", "returned", "running"} else "unknown"
 
 
 def inventory(db, root):
-    """One entry per original task, including successful fallback and partial panels."""
+    """Summarize queue receipts without opening deliverables or replaying tickets."""
+    tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     jobs = {x["id"]: x for x in db.execute(
-        "SELECT id,state,attempts,report_hash,result,json_extract(spec,'$.role') role FROM tasks")}
+        "SELECT id,state,attempts,report_hash,json_extract(spec,'$.role') role FROM tasks")}
     groups = defaultdict(list)
     mapping = group_sources(db)
     for key in jobs:
         groups[mapping.get(key, key)].append(key)
+    # A transferred hold is archived in hold_reviews. Only task_holds is active.
     holds = set()
-    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_holds'").fetchone():
+    if "task_holds" in tables:
         holds.update(x[0] for x in db.execute("SELECT task FROM task_holds"))
-    # Distinguish a missing panelist from a research decision that is
-    # still waiting. Completion of the downstream job is independent evidence.
+    decisions = {}
+    if "data_access_requests" in tables:
+        decisions = {(task, number): decision for task, number, decision in db.execute("""
+            SELECT a.task,a.number,r.decision FROM data_access_requests r
+            JOIN attempts a ON a.ticket=r.ticket WHERE a.outcome=?""", (DATA_REQUEST,))}
     consumed = {dep for dep, in db.execute("""
         SELECT DISTINCT d.value FROM tasks t, json_each(t.spec, '$.after') d
         WHERE t.state IN ('done', 'negative')""")}
-    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dependency_reports'").fetchone():
+    if "dependency_reports" in tables:
         consumed.update(row[0] for row in db.execute("""SELECT r.source FROM dependency_reports r
             JOIN attempts a ON a.ticket=r.ticket JOIN tasks t ON t.id=a.task
             WHERE t.state IN ('done','negative') AND t.attempts=a.number"""))
-    outcomes = Counter()
-    attempts = defaultdict(list)
-    blocks = Counter()
+
+    outcomes, blocks = Counter(), Counter()
+    attempts = defaultdict(dict)
+    refused = Counter()
+    native = defaultdict(Counter)
     last = 0
-    for row in db.execute("SELECT rowid AS seq,task,outcome,detail,agent IS NOT NULL AS sent FROM attempts ORDER BY rowid"):
-        last = row["seq"]
-        attempts[row["task"]].append(row)
-        outcomes[row["outcome"] or "open"] += 1
-        if row["outcome"] == "blocked":
-            reason = row["detail"] or ""
-            if not row["sent"]:
-                blocks["unissued"] += 1
-            elif LINKED.search(reason):
-                blocks["linked"] += 1
-            elif RESTRICTION.search(reason) and re.search(r"refus|safety stop|거절|제공자", reason, re.I):
-                blocks["provider"] += 1
-            else:
-                blocks["other"] += 1
-    counts, history, prior = Counter(), [], Counter()
+    for seq, task, number, outcome, agent in db.execute("""
+            SELECT rowid,task,number,outcome,
+                   CASE WHEN outcome IN ('blocked','safety') THEN agent END
+            FROM attempts ORDER BY rowid"""):
+        last = seq
+        if outcome is None:
+            outcome = "open"
+        elif outcome not in KNOWN:
+            outcome = "unknown"
+        attempts[task][number] = outcome
+        outcomes[outcome] += 1
+        if outcome == "refused":
+            refused[task] += 1
+        if outcome in {DATA_REQUEST, "blocked", "access", "safety"}:
+            blocks[outcome] += 1
+        if outcome in {"blocked", "safety"}:
+            kind = _legacy_kind(root, agent)
+            native[task][kind] += 1
+            if kind == "refused":
+                refused[task] += 1
+
+    counts, history = Counter(), []
+    prior = Counter(jobs[m]["state"] for m in refused)
     for key, members in sorted(groups.items()):
-        events = [r for m in members for r in attempts[m]]
-        states = {jobs[m]["state"] for m in members}
-        missing = [m for m in members if jobs[m]["state"] not in CLOSED]
-        for m in members:
-            if any(e["outcome"] == "refused" for e in attempts[m]):
-                prior[jobs[m]["state"]] += 1
-        problem = any(e["outcome"] not in ("report", "negative", None) for e in events)
-        if states <= CLOSED:
-            action = "settled_after_failure" if problem else "settled"
-        elif "blocked" in states or any(e["outcome"] == "blocked" for e in events):
-            action = "blocked"
-        elif "held" in states or holds.intersection(members):
+        events = [value for m in members for value in attempts[m].values()]
+        member_states = {m: jobs[m]["state"] for m in members}
+        states = set(member_states.values())
+        latest = {m: attempts[m].get(jobs[m]["attempts"]) for m in members}
+        # These are identifiers of recorded deliveries. A separate review must
+        # verify the artifacts before anyone uses them.
+        recorded = [m for m in members if member_states[m] in CLOSED
+                    and latest[m] in DELIVERED and jobs[m]["report_hash"]]
+        pending = [m for m in members if jobs[m]["state"] == "review"]
+        reviewed = [m for m in members if jobs[m]["state"] == "reviewed"]
+        requests = {m: decisions.get((m, jobs[m]["attempts"]), "unknown")
+                    for m in members if latest[m] == DATA_REQUEST}
+        problem = any(e not in DELIVERED | {"open", DATA_REQUEST} for e in events)
+        if "held" in states or holds.intersection(members):
             action = "held"
+        elif states & RESTRICTIONS or RESTRICTIONS.intersection(events) or "denied" in requests.values():
+            action = "restricted_or_unresolved"
+        elif "blocked" in events:
+            action = "legacy_blocked"
+        elif pending:
+            action = "pending_review"
+        elif reviewed:
+            action = "previously_reviewed"
+        elif any(jobs[m]["state"] == "blocked" and d is None for m, d in requests.items()):
+            action = "blocked"
+        elif "blocked" in states:
+            action = "legacy_blocked"
+        elif any(d != "granted" or jobs[m]["state"] == "failed" for m, d in requests.items()):
+            action = "restricted_or_unresolved"
+        elif states <= CLOSED:
+            action = "settled_after_failure" if problem else "settled"
         elif {"queued", "active"} & states:
             action = "in_progress"
-        elif len(members) > len(missing) and any(
-                m in consumed and verify(root, jobs[m]) for m in members if m not in missing):
+        elif consumed.intersection(recorded):
             action = "partial_already_used"
-        elif any(e["outcome"] == "refused" or _restricted(e["detail"]) or RESTRICTION.search(e["detail"] or "")
-                 for m in missing for e in attempts[m]):
-            action = "restricted_or_unresolved"
-        elif len(members) > len(missing):
-            action = "partial" if any(verify(root, jobs[m]) for m in members) else "missing_evidence"
-        elif events and all(e["outcome"] in ("invalid", "failed", "interrupted", "timeout") for e in events):
-            action = "technical_review" if any(TECHNICAL.search(e["detail"] or "") for e in events) else "unclassified"
+        elif states & CLOSED:
+            action = "partial" if recorded else "missing_evidence"
+        elif "refused" in latest.values():
+            action = "refused"
+        elif events and all(e in RETRYABLE | {DATA_REQUEST} for e in events):
+            action = "technical_review"
         else:
             action = "unclassified"
         counts[action] += 1
         if problem or action not in ("settled", "in_progress"):
             record = {"original": key, "role": jobs[key]["role"], "disposition": action,
-                      "members": len(members), "attempts": len(events)}
-            if action == "partial":
-                record["available"] = [m for m in members if verify(root, jobs[m])]
+                      "members": len(members), "attempts": len(events), "member_states": member_states,
+                      "refused_members": {m: refused[m] for m in members if m in refused}}
+            if states & CLOSED:
+                record["recorded_deliveries"] = recorded
+                record["evidence_status"] = "unverified"
+            if pending:
+                record["pending_review"] = pending
+            if reviewed:
+                record["previously_reviewed"] = reviewed
+            if any(m in native for m in members):
+                record["legacy_native"] = {m: dict(native[m]) for m in members if m in native}
             history.append(record)
     return {"through_attempt": last, "attempts": sum(outcomes.values()), "tasks": len(jobs),
             "originals": len(groups), "outcomes": dict(outcomes), "blocked_detail": dict(blocks),
+            "legacy_native": dict(sum(native.values(), Counter())),
             "previously_refused_tasks": dict(prior), "by_original": dict(counts), "review": history}
 
 

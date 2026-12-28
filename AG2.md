@@ -16,13 +16,13 @@ scripts/ag2_session.sh check
 scripts/ag2_session.sh start "$(git rev-parse HEAD)"
 ```
 
-Both `start` and `resume` launch Codex. Each requires a clean checkout and the exact commit. It keeps the workspace and the previous study’s backing data read-only, with a writable mount for the new project. This is protection against accidental writes to those paths. The surrounding system and network remain available to the trusted local session. The launcher takes a single coordinator lock, sets a private cache, installs the [session instructions](src/ag2_research/session.md) as the new project’s AGENTS.md, creates the initial tasks idempotently and runs Astra max in the foreground. It also writes a local summary every 12 hours while the session is running. There is no cloud schedule or outbound notification.
+Both `start` and `resume` launch Codex. Each requires a clean checkout and the exact commit. It keeps the workspace and the previous study’s backing data read-only, with a writable mount for the new project. This is protection against accidental writes to those paths. The surrounding system and network remain available to the trusted local session. The launcher takes a single coordinator lock, sets a private cache, installs the [session instructions](src/ag2_research/coordinator.md) as the new project’s AGENTS.md, creates the initial tasks idempotently and runs Astra max in the foreground. It also writes a local summary every 12 hours while the session is running. There is no cloud schedule or outbound notification.
 
 Finish or stop the old coordinator before restarting the same command. Restarting creates a fresh conversation over the durable queue. Review outstanding tickets before reassigning work. A changed commit, profile or local instructions will not overwrite prior state. Check changes and retain a separate record of any migration.
 
-### Migrate an existing run to v7
+### Migrate an existing run
 
-Keep the old source revision pinned in the queue until the migration. For a v3, v4, v5 or v6 installation with unmodified policy files, keep work in progress running, briefly hold new claims, and use the queue's exact prior revision. The offline path omits `--live` and requires a drained coordinator. Back up user files before any migration.
+Keep the old source revision pinned in the queue until the migration. For a v3 through v7 installation with a verified role profile, keep work in progress running, briefly hold new claims, and use the queue's exact prior revision. The offline path omits `--live` and requires a drained coordinator. Back up user files before any migration.
 
 ```bash
 export PYTHONPATH="$PWD/src"
@@ -35,7 +35,7 @@ python -B -m ag2_research --root "$work" model-order scripts/ag2_workspace/model
 python -B -m ag2_research --root "$work" model-orders
 ```
 
-When upgrading a live v5 or v6 workspace, migrate the queue **before** installing the new shared instructions. A v6 migration verifies the prior seal and retains the original workspace guide and historical manifests. Then follow the [workspace update instructions](scripts/ag2_workspace/README.md) and seal the new policy.
+When upgrading a live v5, v6 or v7 workspace, migrate the queue **before** installing the new shared instructions. The migration archives both the earlier release and the installed guide, including local edits. The current coordinator guide can be edited independently of the role profile. Record approved changes in the [decision history](scripts/ag2_workspace/MODEL_ORDERS.md). Then follow the [workspace update instructions](scripts/ag2_workspace/README.md) and seal the new policy.
 
 Run the upgrade only when the old revision differs from the target. The migration verifies the original, saves the old guide, profile and consistent SQLite snapshot, and changes managed files and metadata under a write lock. The old verified v2 routing upgrade is also supported. Repeating the same migration with the original revision is idempotent. Reload the instructions, current user orders, queue state and 12-hour report process when updating live. Existing seed decisions, attempts, budget and report clock are preserved. Record new evidence under a new ID.
 
@@ -69,7 +69,8 @@ A claim is a reservation. It returns native `spawn_agent` arguments and a ticket
 
 ```bash
 python -B -m ag2_research bind "$ticket" "$agent_id"
-python -B -m ag2_research complete "$ticket"
+# After a terminal notification, review the result and any restrictions before closing the worker.
+python -B -m ag2_research settle "$ticket"
 ```
 
 Each attempt owns a distinct `experiments/<id>/<attempt>/` directory. Its report.md and result.json are ingested together. An example early result is
@@ -78,9 +79,44 @@ Each attempt owns a distinct `experiments/<id>/<attempt>/` directory. Its report
 {"disposition":"report","summary":"Coverage checked. Replication pending.","sources":["Local input inventory, rows 1–4"]}
 ```
 
-Use `negative` for measured negatives and `blocked` for inaccessible work. A candidate requires a nested, [evidence-backed record](src/ag2_research/evidence.py). See the [offline examples](tests/test_ag2_evidence.py). Only a separately logged verification report with a matching hash and verified_candidate_id can satisfy the final queue review check. File identity is checked mechanically. Scientific validity and cohort independence still require review.
+Use `negative` for measured negatives. Workers can return `report`, `negative` or `candidate`. A candidate requires a nested, [evidence-backed record](src/ag2_research/evidence.py). See the [offline examples](tests/test_ag2_evidence.py). Only a separately logged verification report with a matching hash and verified_candidate_id can satisfy the final queue review check. File identity is checked mechanically. Scientific validity and cohort independence still require review.
 
-Use `fail TICKET failed REASON` only after confirming the native attempt stopped. Check `model-orders` for effective assignments and `profile` for the versioned defaults. The supplied user order routes Sonnet 5.6 xhigh → Sonnet 5.5 xhigh → Astra medium and ordinary Opus xhigh → Astra high. Hypothesis, synthesis and challenge use Astra xhigh, Opus xhigh and Fable high together. Direction and methods use Astra xhigh and Opus xhigh. Modeling uses Astra xhigh. These assignments have no fallback. See the [complete role map](src/ag2_research/session.md) and [local ledger](scripts/ag2_workspace/LEDGER.md). Record access or safety restrictions as blocked. Never steal a lease. Submit arrays with `add FILE` as described in the [session guide](src/ag2_research/session.md).
+### Worker settlement
+
+The queue uses native events and checked outputs. Free text cannot select a route. Past restriction receipts remain binding. Respect applicable restrictions independently of settlement. For a pending dataset question follow the procedure below.
+
+For an ordinary native completion, review the evidence and run `settle TICKET` **before closing the agent**. This command checks the latest matching native turn in the local Codex session record, then validates the files. It returns the next action. Only the coordinator can call native tools.
+
+| Action | Coordinator operation |
+|---|---|
+| `send_input` | Pass the returned `send_input` arguments to the native tool once. Acknowledge its receipt with `repair-sent TICKET SUBMISSION`. Keep the same ticket, worker, folder and slot. Ask only for completion of existing work. Recheck both files with `settle` on the next terminal notification. |
+| `wait`, `wait_for_repair` | Wait for the current or correction turn. A repeated check of the old turn cannot send a second request. If delivery definitely failed and no new turn started, use `repair-undeliverable TICKET` and follow its action. |
+| `retry_same` | Close the stopped worker. After the deadline, use `claim --id ID`, spawn in a fresh context with the same model, effort and pinned inputs, then bind. Retry an individual panel member alone. |
+| `fallback` | Close the stopped worker. Respect any deadline and claim the next approved model for that original ID. |
+| `completed`, `stop` | Close the worker. Preserve the accepted result or record the exhausted route and continue independent work. |
+| `review` | For an active receipt, reconcile interrupted calls and unconfirmed sends. After 120 seconds `check_delivery` flags an unacknowledged repair. A verified terminal error of unknown type releases the slot into `review`. Never guess a failure category from an ambiguous HTTP status. |
+
+One recovery is available per assigned model. A native refusal skips recovery. A verified service outage, including a model rate limit or a remote context-compaction failure, triggers a same-model retry. A reply with missing or malformed delivery files triggers correction. A failed recovery uses the next approved model if available. Explicit Retry-After values and the coordinator's pacing limits apply. For HTTP 429 without Retry-After, wait 60 seconds before a retry and 120 seconds after a second rate limit. The queue enforces `retry_at` as a UTC epoch timestamp. No command replays a closed historical assignment.
+
+### Review without assigning work
+
+After explicit authorization, move specific held jobs to review with `review-holds ID [ID ...] --reason "approval reference"`. This archives the hold, preserves every receipt and excludes the task from automatic claims. Check `pending_review` and document each disposition with `record-review ID covered|gap|deferred|restricted --note "evidence reference"`. The result records what was learned without creating a new dispatch or revising a scientific outcome. Preserve existing restrictions and exhausted attempts.
+
+### Waiting for dataset access
+
+Only an outstanding request to the user for specific data access qualifies for `blocked`. Follow the [data access procedure](scripts/ag2_exchange/DATA_ACCESS.md). Ask the user via `request_user_input_async`, retain progress and close the stopped worker's ticket with the first command. DATA and ASK are local labels for the dataset and the exact question and scope. Keep credentials, private correspondence and signed URLs outside the queue.
+
+```bash
+python -B -m ag2_research await-data-access "$ticket" --dataset-id DATA --request-id ASK
+python -B -m ag2_research status
+# After the user grants access and the coordinator verifies it
+python -B -m ag2_research resolve-data-access ASK granted --dataset-id DATA
+python -B -m ag2_research claim --id "$task_id"
+```
+
+Each pending item appears in `pending_data_access` and releases its slot. On confirmation, claim the returned IDs individually. Each receives a new ticket and directory for the original model step, with prior progress available read-only. Other panelists keep their results. For a definitive denial use `denied` in place of `granted`. A deferred reply stays pending. These local commands send nothing externally. Existing `legacy_blocked` receipts cannot be released by an access decision.
+
+Check `model-orders` for effective assignments and `profile` for the versioned defaults. The supplied user order routes Sonnet 5.6 xhigh → Sonnet 5.5 xhigh → Astra medium and ordinary Opus xhigh → Astra high. Hypothesis, synthesis and challenge use Astra xhigh, Opus xhigh and Fable high together. Direction and methods use Astra xhigh and Opus xhigh. Modeling uses Astra xhigh. These assignments have no fallback. See the [complete role map](src/ag2_research/coordinator.md) and [local ledger](scripts/ag2_workspace/LEDGER.md). Submit arrays with `add FILE` as described in the [session guide](src/ag2_research/coordinator.md).
 
 For formal verification and submission tasks, predeclare the same `track` and use that track in the candidate. Ordinary exploration may omit it. The [evidence contract](EVIDENCE.md) describes per-track validation and all required gates. Keep rejected work and early leads separate. The 12-hour queue report groups declared tracks, leaving older untagged entries unclassified.
 
@@ -128,4 +164,4 @@ PYTHONPATH=src python -B -m unittest discover -s tests -p 'test_ag2_*.py'
 
 The tests use disposable directories, invented measurements and a fake CLI. The mount check is skipped on machines without user namespaces. The exchange tests use a separate tmux socket and synthetic ballots. No credentials are needed.
 
-The v7 [hold and audit procedure](scripts/ag2_workspace/README.md#보류와-과거-입력-검사) separates pending work from explicit holds. A hold applies to queued IDs only, including unstarted retries. Keep old hash lists and archived policies in place and use the v7 checker after migration.
+The [hold and audit procedure](scripts/ag2_workspace/README.md#보류와-과거-입력-검사) separates pending work from explicit holds. A hold applies to queued IDs only, including unstarted retries. Keep old hash lists and archived policies in place and use the v8 checker after migration.

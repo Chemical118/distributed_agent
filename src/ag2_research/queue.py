@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import secrets
 import sqlite3
 import time
@@ -14,9 +13,11 @@ from importlib.resources import files
 from pathlib import Path
 
 from . import orders as model_orders
+from . import terminal
 from .evidence import validate_candidate
 from .policy import (
     CONTEXT_FIELDS,
+    DATA_REQUEST,
     DATA_TYPES,
     HEAD_SET,
     JOB_METADATA,
@@ -51,47 +52,16 @@ CREATE TABLE IF NOT EXISTS attempts(
 CREATE INDEX IF NOT EXISTS by_state ON tasks(state);
 """
 RETRYABLE = {"refused", "failed", "invalid", "interrupted", "timeout"}
-BLOCKED = {"blocked", "safety", "access"}
+# These pre-existing restrictions are read-only history, not valid failure inputs.
+RESTRICTIONS = {"safety", "access"}
+DENIED = "data_denied"
+# Pre-existing blocked receipts remain terminal. New access waits can be resolved.
+TERMINAL = RESTRICTIONS | {"blocked"}
 REPORTED = {"done", "negative"}
-# Prefer explicit blocked/safety/access outcomes. Catch unambiguous legacy
-# descriptions too, including Korean reports from both coordinators.
-_RESTRICTION = re.compile(
-    r"\b(?:safety|bio[ _-]?(?:safety|security)|bio(?:logical)?[ _-](?:policy|restrictions?)"
-    r"|bio(?:logical)?[ _-]risk[ _-](?:policy|restrictions?|refusal|block(?:ed)?)"
-    r"|(?:refused|blocked|denied) (?:due to|for) bio(?:logical)?[ _-]risk"
-    r"|content[ _-](?:policy|filter)|(?:access|permission|authori[sz]ation)"
-    r"[ _-](?:denied|blocked|required|restricted|restrictions?|policy)|forbidden|unauthori[sz]ed)\b"
-    r"|(?:생물(?:학적)?|바이오)\s*(?:안전|보안|위해|위험|제한|정책)"
-    r"|(?:안전|보안)상|(?:안전|보안|접근|권한|동의|이용)(?:이|가)?\s*"
-    r"(?:정책|제한|통제|거부|거절|불가|필요|위반|차단|없음|부족|금지)",
-    re.IGNORECASE,
-)
-# Strip only the outage phrase. A status number cannot override another
-# restriction in the message or turn a data usage limit into a rate limit.
-_SERVICE = r"(?:서버|모델|서비스|API)"
-_UNAVAILABLE = _SERVICE + r"\s*(?:접근|이용)\s*불가"
-_OUTAGE = re.compile(
-    rf"(?<!\w){_UNAVAILABLE}"
-    r"(?=\s*[:,(\[]?\s*(?:HTTP\s*)?(?:429|5\d\d)\b)"
-    rf"|(?:^|(?<=[,:\n])|(?<!\w){_SERVICE})\s*이용\s*제한"
-    r"(?=\s*[:,(\[]?\s*(?:HTTP\s*)?429\b)"
-    rf"|\b(?:429|5\d\d)\s*[:-]?\s*{_UNAVAILABLE}"
-    rf"|\b429\s*[:-]?\s*(?:{_SERVICE}\s*)?이용\s*제한",
-    re.IGNORECASE,
-)
 
 
-def _restricted(detail):
-    # Local filesystem failures and negated diagnostics are not restrictions.
-    # Explicit blocked / safety / access codes always win, as do other
-    # unambiguous restrictions in the same message.
-    message = re.sub(
-        r"\bpermission denied (?:while )?(?:writing|creating|opening) (?:local )?"
-        r"(?:cache/|/tmp/|temporary file\b)|"
-        r"\b(?:not (?:a |an )?|no )(?:bio[ _-]?)?safety (?:refusal|restriction|violation)\b",
-        "", detail or "", flags=re.IGNORECASE,
-    )
-    return bool(_RESTRICTION.search(_OUTAGE.sub("", message)))
+class OutputIssue(ValueError):
+    """Missing or malformed delivery that a normally completed worker can correct."""
 
 
 def _text(value, label: str) -> str:
@@ -192,10 +162,10 @@ def initialize(root: Path, revision: str) -> dict:
     for name in SUBDIRS:
         (root / name).mkdir(mode=0o700, exist_ok=True)
     guide = inside(root, "AGENTS.md")
-    template = files("ag2_research").joinpath("session.md").read_bytes()
-    if guide.exists() and guide.read_bytes() != template:
-        raise ValueError("local project instructions differ; preserving them")
+    if guide.exists() and (not guide.is_file() or guide.stat().st_nlink != 1):
+        raise ValueError("expected a regular project guide")
     if not guide.exists():
+        template = files("ag2_research").joinpath("coordinator.md").read_bytes()
         with guide.open("xb") as out:
             out.write(template)
     cfg = inside(root, "config/profile.json")
@@ -247,7 +217,7 @@ class Queue:
         with self._transaction() as db:
             if not db.execute(
                 """SELECT 1 FROM meta WHERE key IN
-                ('v1_revision','v2_revision','v3_revision','v4_revision','v5_revision','v6_revision')"""
+                ('v1_revision','v2_revision','v3_revision','v4_revision','v5_revision','v6_revision','v7_revision')"""
             ).fetchone():
                 return set()
             return {row[0] for row in db.execute("SELECT id FROM tasks")}
@@ -316,6 +286,54 @@ class Queue:
             already_held.append(job)
         return {"held": held, "already_held": already_held}
 
+    def review_holds(self, job_ids: list[str], reason: str):
+        """Release an approved list for triage only. This never grants a new attempt."""
+        if not isinstance(job_ids, list) or not job_ids:
+            raise ValueError("expected a nonempty list of task IDs")
+        jobs = dict.fromkeys(identity(key) for key in job_ids)
+        reason = _text(reason, "release reason")
+        now = _now()
+        with self._transaction(write=True) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS hold_reviews(
+                task TEXT PRIMARY KEY REFERENCES tasks(id), reason TEXT NOT NULL,
+                held_at INTEGER NOT NULL, released_at INTEGER NOT NULL, release_reason TEXT NOT NULL
+            )""")
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='task_holds' AND type='table'").fetchone():
+                raise ValueError("no held tasks")
+            changed = []
+            for key in jobs:
+                if db.execute("SELECT 1 FROM hold_reviews WHERE task=?", (key,)).fetchone():
+                    continue
+                row = db.execute("""SELECT h.reason,h.held_at FROM task_holds h
+                    JOIN tasks t ON t.id=h.task WHERE h.task=? AND t.state='held'
+                    AND NOT EXISTS(SELECT 1 FROM attempts WHERE task=t.id AND ended IS NULL)""",
+                    (key,)).fetchone()
+                if not row:
+                    raise ValueError(f"not a held task: {key}")
+                db.execute("INSERT INTO hold_reviews VALUES(?,?,?,?,?)", (key, *row, now, reason))
+                db.execute("DELETE FROM task_holds WHERE task=?", (key,))
+                db.execute("UPDATE tasks SET state='review' WHERE id=?", (key,))
+                changed.append(key)
+            return {"changed": changed, "state": "review"}
+
+    def record_review(self, task: str, decision: str, note: str):
+        """Document a review without rewriting past attempts or authorizing a replay."""
+        identity(task)
+        if decision not in {"covered", "gap", "deferred", "restricted"}:
+            raise ValueError("unknown review decision")
+        note = _text(note, "review evidence or rationale")
+        with self._transaction(write=True) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS review_decisions(
+                task TEXT PRIMARY KEY REFERENCES tasks(id), decision TEXT NOT NULL,
+                note TEXT NOT NULL, recorded_at INTEGER NOT NULL
+            )""")
+            if not db.execute("""UPDATE tasks SET state='reviewed' WHERE id=? AND state='review'
+                                  AND NOT EXISTS(SELECT 1 FROM attempts WHERE task=? AND ended IS NULL)""",
+                              (task, task)).rowcount:
+                raise ValueError("expected a pending review")
+            db.execute("INSERT INTO review_decisions VALUES (?,?,?,?)", (task, decision, note, _now()))
+            return {"id": task, "state": "reviewed", "decision": decision}
+
     def record_order(self, order: dict) -> dict:
         with self._transaction(write=True) as db:
             was_grouped = bool(model_orders.group_routes(model_orders.overrides(model_orders.load(db))))
@@ -342,14 +360,14 @@ class Queue:
                         db, sorted(halves), "Incomplete legacy pair at group cutover. Preserve prior work."
                     )["held"]
                 # Preserve original receipts but make ineligible prior retries visible.
-                old = list(db.execute("""SELECT t.id,a.detail FROM tasks t
+                old = list(db.execute("""SELECT t.id,a.outcome,a.detail FROM tasks t
                     JOIN attempts a ON a.task=t.id AND a.number=t.attempts
                     WHERE t.state='queued' AND a.ended IS NOT NULL"""))
-                restricted = [r["id"] for r in old if _restricted(r["detail"])]
+                restricted = [r["id"] for r in old if r["outcome"] in RESTRICTIONS]
                 if restricted:
-                    db.executemany("UPDATE tasks SET state='blocked' WHERE id=?",
+                    db.executemany("UPDATE tasks SET state='failed' WHERE id=?",
                                    [(key,) for key in restricted])
-                    result["blocked_at_cutover"] = restricted
+                    result["restricted_at_cutover"] = restricted
             return result
 
     def orders(self) -> dict:
@@ -377,19 +395,48 @@ class Queue:
         return dict(db.execute("SELECT task,source FROM task_groups"))
 
     @staticmethod
-    def _dependency_states(db, jobs, history):
+    def _access_requests(db):
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='data_access_requests'"
+        ).fetchone():
+            return {}
+        return {(r["task"], r["number"]): dict(r) for r in db.execute("""
+            SELECT a.task,a.number,a.model,a.effort,r.request_id,r.dataset_id,r.decision,r.decided_at
+            FROM data_access_requests r JOIN attempts a ON a.ticket=r.ticket
+            WHERE a.outcome=? AND a.ended IS NOT NULL ORDER BY a.rowid""", (DATA_REQUEST,))}
+
+    @staticmethod
+    def _recoveries(db):
+        """One-shot decisions stay attached to the original receipt."""
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempt_recovery'"
+        ).fetchone():
+            return {}
+        records = {}
+        for row in db.execute("""SELECT a.task,a.number,a.model,a.effort,a.outcome,
+                r.action,r.turn_id,r.ready_at,r.http_code FROM attempt_recovery r
+                JOIN attempts a ON a.ticket=r.ticket"""):
+            records.setdefault((row["task"], row["number"]), {})[row["action"]] = dict(row)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='repair_delivery'").fetchone():
+            for task, number, sent in db.execute("""SELECT a.task, a.number, d.submitted_at
+                    FROM attempts a JOIN repair_delivery d ON d.ticket=a.ticket"""):
+                records[task, number]["send_input"]["submitted_at"] = sent
+        return records
+
+    @staticmethod
+    def _dependency_states(db, jobs, history, requests):
         """Honor receipts even if a partial restore left a stale task state."""
-        current = {job["id"]: job for job in jobs}
-        states = {key: job["state"] for key, job in current.items()}
+        states = {job["id"]: job["state"] for job in jobs}
         for attempt in history:
             key, outcome = attempt["task"], attempt["outcome"]
-            # Free text only describes the current unresolved failure. A
-            # completed fallback retains its decision under the original rules.
-            if outcome in BLOCKED or (
-                states.get(key) in {"queued", "failed"} and outcome in RETRYABLE
-                and attempt["number"] == current[key]["attempts"] and _restricted(attempt["detail"])
-            ):
-                states[key] = "blocked"
+            if outcome == DATA_REQUEST:
+                decision = requests.get((key, attempt["number"]), {}).get("decision")
+                if decision == "denied":
+                    states[key] = DENIED
+                elif decision is None and states.get(key) not in RESTRICTIONS:
+                    states[key] = DATA_REQUEST
+            elif outcome in TERMINAL:
+                states[key] = outcome
             elif attempt["ended"] is None and states.get(key) in REPORTED:
                 states[key] = "active"
         if db.execute(
@@ -402,7 +449,7 @@ class Queue:
     @staticmethod
     def _dependency_blocks(db, states, members):
         """Trace restrictions through actual report handoffs and pinned experiment files."""
-        pending = [(key, key) for key, state in states.items() if state in BLOCKED or state == "held"]
+        pending = [(key, key) for key, state in states.items() if state in TERMINAL or state in ("held", DATA_REQUEST, DENIED, "review", "reviewed")]
         if not pending:
             return {}
         children = {}
@@ -424,9 +471,10 @@ class Queue:
                 parts = Path(relative).parts
                 if len(parts) > 1 and parts[0] == "experiments":
                     children.setdefault(parts[1], set()).add(child)
+        peers = {}
         for key, source in members.items():
-            children.setdefault(key, set()).add(source)
-            children.setdefault(source, set()).add(key)
+            peers.setdefault(key, set()).add(source)
+            peers.setdefault(source, set()).add(key)
 
         # Keep the original reason visible even across several downstream groups.
         blocks = {}
@@ -435,14 +483,19 @@ class Queue:
             reasons = blocks.setdefault(key, {})
             if origin in reasons:
                 continue
-            reasons[origin] = states[origin]
+            reasons[origin] = "access" if states[origin] == DENIED else states[origin]
             pending.extend((child, origin) for child in children.get(key, ()))
+            # A dataset decision follows actual inputs only, never an unrelated peer.
+            if states[origin] not in {DATA_REQUEST, DENIED, "review", "reviewed"}:
+                pending.extend((peer, origin) for peer in peers.get(key, ()))
         return blocks
 
     @staticmethod
     def _dependencies(spec, members, states, restricted, available):
         """List choices for each required report, or None if this child must wait."""
-        if restricted.intersection(spec["after"]):
+        # A named member awaiting data can be replaced by a valid group report
+        # under the same rules as a missing report. Pinned files stay unavailable.
+        if any(key in restricted and states.get(key) != DATA_REQUEST for key in spec["after"]):
             return None
         for relative in spec["inputs"]:
             parts = Path(relative).parts
@@ -506,7 +559,6 @@ class Queue:
             last is not None
             and last["number"] == row["attempts"]
             and last["outcome"] in RETRYABLE
-            and not _restricted(last["detail"])
             and model_orders.can_retry(db, role, last, ledger=ledger)
         )
 
@@ -541,9 +593,10 @@ class Queue:
             if remaining <= 0:
                 return []
             members = self._memberships(db)
-            states = self._dependency_states(db, rows.values(), history)
+            requests = self._access_requests(db)
+            states = self._dependency_states(db, rows.values(), history, requests)
             restricted = set(self._dependency_blocks(db, states, members))
-            usable = REPORTED | {"active", "queued", "failed"}
+            usable = REPORTED | {"active", "queued", "failed", DATA_REQUEST, DENIED, "review", "reviewed"}
             stopped = {src for key, src in members.items() if states.get(key) not in usable}
             restricted.update(key for key, src in members.items() if src in stopped)
             # Claim order breaks ties between reports completed in the same second.
@@ -553,7 +606,17 @@ class Queue:
                 if (key in members and key not in restricted and states[key] in REPORTED
                         and rows[key]["attempts"] == attempt["number"]):
                     available.setdefault(members[key], []).append(key)
-            unavailable = active | restricted | members.keys()
+            resumes = {key for (key, n), request in requests.items()
+                       if request["decision"] == "granted" and rows[key]["attempts"] == n}
+            recovery = {key: actions for (key, n), actions in self._recoveries(db).items()
+                        if rows[key]["attempts"] == n}
+            repeats = {key: actions["retry_same"] for key, actions in recovery.items()
+                       if "retry_same" in actions and actions["retry_same"]["outcome"] == "failed"}
+            now = _now()
+            delayed = {key for key, actions in recovery.items()
+                       if any(r["ready_at"] > now for r in actions.values())}
+            resumes.update(repeats)
+            unavailable = active | restricted | delayed | (members.keys() - resumes)
             result, receipts = [], []
             for key, row in rows.items():
                 if job_id is not None and key != job_id:
@@ -571,15 +634,28 @@ class Queue:
                 if prior:
                     if group:
                         return []
-                    if not self._retry_ready(db, ledger, row, role):
+                    if key not in resumes and not self._retry_ready(db, ledger, row, role):
                         continue
                 elif not group and groups and (role in groups or model_orders.is_peer(key)):
                     if job_id is not None:
                         raise ValueError("use claim-group --id with the original task ID")
                     continue
-                choices = self._dependencies(spec, members, states, restricted, available)
-                if choices is None:
-                    continue
+                if key in resumes and spec["after"]:
+                    # A panel may have returned new opinions during the wait.
+                    # Continue from the exact reports the paused worker received.
+                    pinned = self._prior_reports(db, key, prior, spec["after"])
+                    if not pinned or any(
+                        rows[source]["attempts"] != n or rows[source]["report_hash"] != expected_hash
+                        for source, n, expected_hash in pinned
+                    ):
+                        raise ValueError(f"paused task's inputs changed: {key}")
+                    if any(source in restricted or states.get(source) not in REPORTED for source, _, _ in pinned):
+                        continue
+                    choices = [[source] for source, _, _ in pinned]
+                else:
+                    choices = self._dependencies(spec, members, states, restricted, available)
+                    if choices is None:
+                        continue
                 if group and len(groups[role]) > remaining:
                     return []
                 specs = [spec]
@@ -589,7 +665,12 @@ class Queue:
                         return []
                 files, dependencies = self._inputs(spec, choices, rows)
                 for member in specs:
-                    item = self._reserve(db, ledger, member, prior + 1, files)
+                    item = self._reserve(db, ledger, member, prior + 1, files, requests)
+                    repeat = repeats.get(member["id"])
+                    if repeat and (item["spawn"]["model"], item["spawn"]["reasoning_effort"]) != (
+                        repeat["model"], repeat["effort"]
+                    ):
+                        raise ValueError("service retry changed the assigned model or effort")
                     result.append(item)
                     receipts.extend(
                         (item["ticket"], dep, rows[dep]["attempts"], rows[dep]["report_hash"])
@@ -615,6 +696,33 @@ class Queue:
                     raise ValueError(f"refusing to overwrite nonempty {folder}")
             return result
 
+    @staticmethod
+    def _prior_reports(db, key, prior, names):
+        """Resume a pre-receipt ticket only with its original, already finished inputs."""
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dependency_reports'").fetchone():
+            pinned = list(db.execute("""SELECT d.source,d.source_attempt,d.report_hash
+                FROM dependency_reports d JOIN attempts a ON a.ticket=d.ticket
+                WHERE a.task=? AND a.number=? ORDER BY d.rowid""", (key, prior)))
+            if pinned:
+                return pinned
+        # v6 and older required all exact named dependencies. Do not infer
+        # substitutions after that cutover, even when the table is missing.
+        legacy = db.execute("""SELECT started FROM attempts WHERE task=? AND number=? AND
+            rowid <= (SELECT max(CAST(value AS INTEGER)) FROM meta
+                WHERE key GLOB 'v[1-6]_last_attempt_rowid')""", (key, prior)).fetchone()
+        if not legacy:
+            return []
+        pinned = []
+        for source in names:
+            report = db.execute("""SELECT t.id,t.attempts,t.report_hash FROM tasks t
+                JOIN attempts a ON t.id=a.task AND a.number=t.attempts WHERE t.id=?
+                AND a.ended<=? AND a.outcome IN ('report','candidate','negative')
+                AND t.report_hash IS NOT NULL""", (source, legacy[0])).fetchone()
+            if not report:
+                return []
+            pinned.append(report)
+        return pinned
+
     def _inputs(self, spec, choices, rows):
         files, selected = [], []
         for relative, hashed in spec["inputs"].items():
@@ -636,20 +744,45 @@ class Queue:
                 raise ValueError(f"dependency changed: {', '.join(candidates)}")
         return list(dict.fromkeys(files)), selected
 
-    def _reserve(self, db, ledger, spec, number, files):
+    def _reserve(self, db, ledger, spec, number, files, requests):
         job = spec["id"]
         folder = inside(self.root, f"experiments/{job}/{number}")
         if folder.exists() and any(folder.iterdir()):
             raise ValueError(f"refusing to overwrite nonempty {folder}")
         ticket = secrets.token_hex(16)
         steps = model_orders.route_for(db, ledger, job, spec["role"], first_claim=number == 1)
+        step = model_orders.route_number(db, job, number)
         if steps is None:
-            assignment = packet(spec, folder, number, files)
+            assignment = packet(spec, folder, step, files)
         else:
-            if not 1 <= number <= len(steps):
-                raise ValueError(f"no attempt {number} for {job}")
+            if not 1 <= step <= len(steps):
+                raise ValueError(f"no model step {step} for {job}")
             assignment = packet(spec, folder, 1, files)
-            assignment["model"], assignment["reasoning_effort"] = steps[number - 1]
+            assignment["model"], assignment["reasoning_effort"] = steps[step - 1]
+        if step != number:
+            approved = [r["dataset_id"] for (key, _), r in requests.items()
+                        if key == job and r["decision"] == "granted"]
+            if approved:
+                assignment["message"] += (
+                    f"\nAccess confirmed for {encode(approved)}. Use only the approved scope. "
+                    "Keep credentials and restricted data out of model inputs."
+                )
+            previous = requests.get((job, number - 1))
+            if previous:
+                if (assignment["model"], assignment["reasoning_effort"]) != (
+                    previous["model"], previous["effort"]
+                ):
+                    raise ValueError("resumed assignment does not match the paused model")
+            # A retry after an access grant still needs the original progress.
+            progress = [inside(self.root, f"experiments/{job}/{n}") for (task, n), req in requests.items()
+                        if task == job and req["decision"] == "granted"
+                        and (req["model"], req["effort"]) == (assignment["model"], assignment["reasoning_effort"])]
+            if progress:
+                assignment["message"] += (
+                    " Resume the pending step. Review your prior progress read-only in "
+                    + ", ".join(map(str, progress))
+                    + ". Verify partial work before use. Write new outputs only to the new directory."
+                )
         db.execute("UPDATE tasks SET state='active', attempts=? WHERE id=?", (number, job))
         db.execute(
             "INSERT INTO attempts(ticket,task,number,model,effort,started) VALUES(?,?,?,?,?,?)",
@@ -677,32 +810,226 @@ class Queue:
         return {"id": row["task"], "agent": agent}
 
     def fail(self, ticket: str, cause: str, detail: str):
-        if cause not in RETRYABLE | BLOCKED:
+        if cause not in RETRYABLE:
             raise ValueError("unknown failure category")
         detail = _text(detail, "failure without credentials")
-        if cause in BLOCKED or _restricted(detail):
-            cause = "blocked"
-        with self._transaction(write=True) as db:
-            row = self._active(db, ticket)
-            role = db.execute(
-                "SELECT json_extract(spec,'$.role') FROM tasks WHERE id=?", (row["task"],)
-            ).fetchone()[0]
-            if cause == "blocked":
-                state = "blocked"
-            elif row["task"] in self._memberships(db):
-                state = "failed"
-            elif model_orders.can_retry(db, role, row):
-                state = "queued"
-            else:
-                state = "failed"
-            db.execute(
-                "UPDATE attempts SET ended=?,outcome=?,detail=? WHERE ticket=?",
-                (_now(), cause, detail, ticket),
-            )
-            db.execute("UPDATE tasks SET state=? WHERE id=?", (state, row["task"]))
-        return {"id": row["task"], "state": state}
+        return self._process(ticket, cause, detail)
 
     def complete(self, ticket: str):
+        return self._process(ticket, "complete")
+
+    def settle(self, ticket: str):
+        """Inspect a native completion before closing its agent or consuming a route step."""
+        return self._process(ticket, "settle")
+
+    def _process(self, ticket, command, detail=None):
+        with self._transaction() as db:
+            row = self._active(db, ticket)
+            prior = self._recoveries(db).get((row["task"], row["number"]), {})
+        event = terminal.read_terminal(self.root, row["agent"]) if row["agent"] else terminal.Terminal("unknown")
+        pending = {"id": row["task"], "state": "active"}
+        repair = prior.get("send_input")
+        if event.kind == "running":
+            return dict(pending, action="wait")
+        if repair and repair["turn_id"] == event.turn_id:
+            # A reservation precedes native delivery. A lost acknowledgement
+            # requires reconciliation, never an automatic second send.
+            if "submitted_at" not in repair and _now() - repair["ready_at"] >= 120:
+                return dict(pending, action="review", reason="check unconfirmed repair delivery")
+            return dict(pending, action="wait_for_repair", sent="submitted_at" in repair)
+        if event.kind == "service":
+            return self._recover(ticket, event, "retry_same")
+        if event.kind == "refused":
+            return self._failure(ticket, "refused", "Native stop_reason=refusal", action=True)
+        if event.kind == "aborted" and (command == "interrupted" or repair):
+            return self._failure(ticket, "interrupted", "Native turn aborted", action=True)
+        if event.kind == "unknown" and event.turn_id:
+            # A native task_complete contains an error, but its type is uncertain.
+            # Preserve the receipt and free this slot without guessing a new route.
+            with self._transaction(write=True) as db:
+                row = self._active(db, ticket)
+                if terminal.read_terminal(self.root, row["agent"]) != event:
+                    return dict(pending, action="review", reason="worker state changed")
+                detail = f"HTTP {event.code}" if event.code else "Unknown native terminal error"
+                result = self._close_attempt(db, row, "unclassified", detail, "review")
+                return dict(result, action="review", http_code=event.code, reason=detail)
+        if event.kind != "returned":
+            # Missing evidence cannot establish a service outage or a refusal.
+            # Keep the explicit offline API for legacy or unbound assignments.
+            if command == "settle" or repair or event.turn_id:
+                return dict(pending, action="review", http_code=event.code)
+            if command == "complete":
+                return self._complete(ticket)
+            return self._failure(ticket, command, detail)
+        if command in RETRYABLE:
+            if command == "invalid":
+                return self._recover(ticket, event, "send_input")
+            return dict(pending, action="review", reason="worker returned a reply, verify the reported issue")
+        try:
+            result = self._complete(ticket)
+        except OutputIssue as exc:
+            return self._recover(ticket, event, "send_input", str(exc))
+        return dict(result, action="completed")
+
+    def _failure(self, ticket, cause, detail, *, action=False):
+        with self._transaction(write=True) as db:
+            row = self._active(db, ticket)
+            return self._finish_failure(db, row, cause, detail, action=action)
+
+    def _finish_failure(self, db, row, cause, detail, *, action=True):
+        role = db.execute(
+            "SELECT json_extract(spec,'$.role') FROM tasks WHERE id=?", (row["task"],)
+        ).fetchone()[0]
+        retry = (cause in RETRYABLE and row["task"] not in self._memberships(db)
+                 and model_orders.can_retry(db, role, row))
+        result = self._close_attempt(db, row, cause, detail, "queued" if retry else "failed")
+        if action:
+            result.update(action="fallback" if retry else "stop", outcome=cause)
+        return result
+
+    def _recover(self, ticket, event, action, issue="Check the required report and JSON fields."):
+        """Reserve a single recovery per model step, even across restarts or concurrent checks."""
+        with self._transaction(write=True) as db:
+            row = self._active(db, ticket)
+            job = row["task"]
+            db.execute("""CREATE TABLE IF NOT EXISTS attempt_recovery(
+                ticket TEXT NOT NULL REFERENCES attempts(ticket),
+                action TEXT NOT NULL CHECK(action IN ('retry_same','send_input','defer_fallback')),
+                turn_id TEXT NOT NULL, ready_at INTEGER NOT NULL, http_code INTEGER,
+                PRIMARY KEY(ticket, action)
+            )""")
+            previous = db.execute("""SELECT r.turn_id,r.ticket FROM attempt_recovery r
+                JOIN attempts a ON a.ticket=r.ticket
+                WHERE a.task=? AND a.model=? AND r.action IN ('retry_same','send_input')""",
+                (job, row["model"])).fetchone()
+            delay = event.retry_after
+            if delay is None:
+                delay = (120 if previous else 60) if event.code == 429 else 0
+            ready = _now() + delay
+            if previous:
+                if previous["ticket"] == ticket and previous["turn_id"] == event.turn_id:
+                    return {"id": job, "state": "active", "action": "wait_for_repair"}
+                if action == "send_input":
+                    return self._finish_failure(db, row, "invalid", "Invalid outputs after recovery")
+                result = self._finish_failure(db, row, "failed", "Execution service error after recovery")
+                if delay and result["state"] == "queued":
+                    db.execute("INSERT INTO attempt_recovery VALUES(?,?,?,?,?)",
+                               (ticket, "defer_fallback", event.turn_id, ready, event.code))
+                    result["retry_at"] = ready
+                return result
+            states = self._dependency_states(
+                db, db.execute("SELECT id,state,attempts FROM tasks"),
+                db.execute("SELECT task,number,outcome,detail,ended FROM attempts"),
+                self._access_requests(db),
+            )
+            if job in self._dependency_blocks(db, states, self._memberships(db)):
+                return {"id": job, "state": "active", "action": "review", "interrupt_required": True}
+            db.execute("INSERT INTO attempt_recovery VALUES(?,?,?,?,?)",
+                       (ticket, action, event.turn_id, ready, event.code))
+            if action == "retry_same":
+                reason = "Execution service failure" + (f" HTTP {event.code}" if event.code else "")
+                result = self._close_attempt(db, row, "failed", reason, "queued")
+                return dict(result, action=action, retry_at=ready, model=row["model"], effort=row["effort"])
+            folder = inside(self.root, f"experiments/{job}/{row['number']}")
+            message = (
+                f"Finish the existing assignment in {folder}. Delivery check: {issue} "
+                "Use only the work and evidence already gathered. No new search, data access, or analysis. "
+                "Write the Korean report.md and result.json in this directory. Include a nonempty summary, "
+                "the original disposition, and sources as a nonempty list of precise, verified locators. "
+                "Keep unverified material and missing evidence explicit. Never invent findings or citations. "
+                "If a requirement cannot be met, report the gap. Verify both files and JSON before replying."
+            )
+            return {"id": job, "state": "active", "action": action,
+                    "send_input": {"target": row["agent"], "interrupt": False, "message": message}}
+
+    def repair_sent(self, ticket: str, submission: str):
+        """Acknowledge a successful send_input without resending on restart."""
+        submission = identity(submission)
+        with self._transaction(write=True) as db:
+            row = self._active(db, ticket)
+            repair = self._recoveries(db).get((row["task"], row["number"]), {}).get("send_input")
+            if not repair:
+                raise ValueError("no pending repair")
+            db.execute("""CREATE TABLE IF NOT EXISTS repair_delivery(
+                ticket TEXT PRIMARY KEY REFERENCES attempts(ticket), submission TEXT UNIQUE NOT NULL,
+                submitted_at INTEGER NOT NULL
+            )""")
+            sent = db.execute("SELECT submission FROM repair_delivery WHERE ticket=?", (ticket,)).fetchone()
+            if sent and sent[0] != submission:
+                raise ValueError("repair already submitted")
+            if not sent:
+                db.execute("INSERT INTO repair_delivery VALUES(?,?,?)", (ticket, submission, _now()))
+            return {"id": row["task"], "state": "active", "sent": True}
+
+    def repair_undeliverable(self, ticket):
+        """Close an unsent repair only after its original completion is reconfirmed."""
+        with self._transaction(write=True) as db:
+            row = self._active(db, ticket)
+            repair = self._recoveries(db).get((row["task"], row["number"]), {}).get("send_input")
+            if not repair:
+                raise ValueError("no pending repair")
+            if "submitted_at" in repair:
+                raise ValueError("repair already submitted")
+            latest = terminal.read_terminal(self.root, row["agent"])
+            if latest.kind != "returned" or latest.turn_id != repair["turn_id"]:
+                raise ValueError("worker state changed, use settle")
+            return self._finish_failure(db, row, "invalid", "Correction could not be delivered")
+
+    def await_data_access(self, ticket: str, *, dataset_id: str, request_id: str):
+        """Pause only while a specific data access question is pending with the user."""
+        dataset_id, request_id = identity(dataset_id), identity(request_id)
+        with self._transaction(write=True) as db:
+            row = self._active(db, ticket)
+            if row["agent"] and terminal.read_terminal(self.root, row["agent"]).kind not in {"returned", "aborted"}:
+                raise ValueError("confirm the worker stopped before requesting access")
+            db.execute("""CREATE TABLE IF NOT EXISTS data_access_requests(
+                ticket TEXT PRIMARY KEY NOT NULL REFERENCES attempts(ticket),
+                dataset_id TEXT NOT NULL, request_id TEXT NOT NULL,
+                decision TEXT CHECK(decision IN ('granted','denied')), decided_at INTEGER
+            )""")
+            if db.execute("""SELECT 1 FROM data_access_requests WHERE request_id=?
+                    AND (dataset_id<>? OR decision IS NOT NULL)""", (request_id, dataset_id)).fetchone():
+                raise ValueError("request ID already resolved or assigned to different data")
+            db.execute("INSERT INTO data_access_requests(ticket,dataset_id,request_id) VALUES(?,?,?)",
+                       (ticket, dataset_id, request_id))
+            return self._close_attempt(db, row, DATA_REQUEST, dataset_id, "blocked")
+
+    def resolve_data_access(self, request_id: str, dataset_id: str, decision: str):
+        """Atomically resume only the tickets waiting on this exact user request."""
+        request_id, dataset_id = identity(request_id), identity(dataset_id)
+        if decision not in ("granted", "denied"):
+            raise ValueError("expected granted or denied")
+        with self._transaction(write=True) as db:
+            matches = [r for r in self._access_requests(db).values()
+                       if r["request_id"] == request_id and r["dataset_id"] == dataset_id]
+            if not matches:
+                raise ValueError("no matching data access request")
+            if all(r["decision"] == decision for r in matches):
+                return {"decision": decision, "changed": []}
+            if any(r["decision"] is not None for r in matches):
+                raise ValueError("data access request already resolved")
+            state = "queued" if decision == "granted" else "failed"
+            for request in matches:
+                updated = db.execute("""UPDATE tasks SET state=?
+                    WHERE id=? AND state='blocked' AND attempts=?""",
+                    (state, request["task"], request["number"]))
+                if updated.rowcount != 1:
+                    raise ValueError("stale data access request")
+            db.execute("""UPDATE data_access_requests SET decision=?,decided_at=?
+                WHERE request_id=? AND dataset_id=? AND decision IS NULL""",
+                (decision, _now(), request_id, dataset_id))
+            return {"decision": decision, "changed": [r["task"] for r in matches]}
+
+    @staticmethod
+    def _close_attempt(db, row, cause, detail, state):
+        db.execute(
+            "UPDATE attempts SET ended=?,outcome=?,detail=? WHERE ticket=?",
+            (_now(), cause, detail, row["ticket"]),
+        )
+        db.execute("UPDATE tasks SET state=? WHERE id=?", (state, row["task"]))
+        return {"id": row["task"], "state": state}
+
+    def _complete(self, ticket: str):
         with self._transaction() as db:
             row = self._active(db, ticket)
             declared = db.execute(
@@ -715,32 +1042,41 @@ class Queue:
         report = inside(self.root, relative + "report.md")
         raw = inside(self.root, relative + "result.json")
         if not all(p.is_file() and p.stat().st_size <= 4_194_304 for p in (report, raw)):
-            raise ValueError("expected report.md and result.json, max 4 MiB each")
-        report_bytes = report.read_bytes()
-        _text(report_bytes.decode(), "report")
-        data = json.loads(raw.read_text())
+            raise OutputIssue("expected report.md and result.json, max 4 MiB each")
+        try:
+            report_bytes = report.read_bytes()
+            _text(report_bytes.decode(), "report")
+            data = json.loads(raw.read_text(encoding="utf-8"))
+            encode(data).encode("utf-8")  # reject NaN, overflow and invalid surrogate escapes
+        except (ValueError, RecursionError) as exc:
+            raise OutputIssue("expected a nonempty UTF-8 report and valid JSON") from exc
         if type(data) is not dict:
-            raise ValueError("result must be an object")
+            raise OutputIssue("result must be an object")
         disposition = data.get("disposition")
-        _text(data.get("summary"), "summary")
+        if disposition not in ("candidate", "report", "negative"):
+            raise OutputIssue("expected report, negative or candidate disposition")
+        if not isinstance(data.get("summary"), str) or not data["summary"].strip():
+            raise OutputIssue("nonempty summary required")
         sources = data.get("sources")
         if (
             not isinstance(sources, list)
-            or (disposition != "blocked" and not sources)
+            or not sources
             or any(not isinstance(s, str) or not s.strip() for s in sources)
         ):
-            raise ValueError("source locators are required except for blocked work")
-        if disposition not in ("candidate", "report", "negative", "blocked"):
-            raise ValueError("unknown disposition")
+            raise OutputIssue("source locators are required")
         if ("candidate" in data) != (disposition == "candidate"):
-            raise ValueError("candidate payload must match disposition")
-        state = {"blocked": "blocked", "negative": "negative"}.get(disposition, "done")
+            raise OutputIssue("candidate payload must match disposition")
+        state = "negative" if disposition == "negative" else "done"
         grade, label = {}, None
         if disposition == "candidate":
             if (declared not in TRACKS or not isinstance(data["candidate"], dict)
                     or data["candidate"].get("track") != declared):
-                raise ValueError("candidate track must match the predeclared task track")
-            grade = validate_candidate(data["candidate"], self.root)
+                raise OutputIssue("candidate track must match the predeclared task track")
+            try:
+                grade = validate_candidate(data["candidate"], self.root)
+            except (ValueError, TypeError, OverflowError) as exc:
+                # Keep validator exceptions and untrusted evidence strings out of the prompt.
+                raise OutputIssue("candidate schema or evidence is invalid; preserve original evidence") from exc
             label = data["candidate"]["id"]
         with self._transaction(write=True) as db:
             self._active(db, ticket)
@@ -790,12 +1126,14 @@ class Queue:
             members = self._memberships(db)
             by_id = {job["id"]: job for job in jobs}
             history = [dict(r) for r in db.execute("SELECT * FROM attempts ORDER BY rowid")]
-            states = self._dependency_states(db, jobs, history)
+            requests = self._access_requests(db)
+            recoveries = self._recoveries(db)
+            states = self._dependency_states(db, jobs, history, requests)
             blocks = self._dependency_blocks(db, states, members)
             problems = {}
             for key, source in members.items():
                 if states.get(key) not in REPORTED:
-                    problems.setdefault(source, {})[key] = states.get(key, "missing")
+                    problems.setdefault(source, {})[key] = ("access" if states.get(key) == DENIED else states.get(key, "missing"))
             for job in jobs:
                 source = members.get(job["id"])
                 if source:
@@ -808,7 +1146,7 @@ class Queue:
                            if members.get(origin, origin) != members.get(key, key)}
                 for dep in json.loads(deps or "[]"):
                     missing.update(problems.get(members.get(dep), {}))
-                    if dep in members or dep not in blocks.get(dep, {}):
+                    if dep in members or dep not in blocks.get(dep, {}) or states.get(dep) in {DATA_REQUEST, DENIED}:
                         missing.update(blocks.get(dep, {}))
                 if missing:
                     job["dependency_gaps"] = missing
@@ -816,10 +1154,34 @@ class Queue:
                     job["retry_blocked"] = blocks[key]
             for attempt in history:
                 key = attempt["task"]
+                recovery = recoveries.get((key, attempt["number"]), {})
+                if recovery:
+                    attempt["recovery"] = list(recovery)
+                    if "send_input" in recovery and attempt["ended"] is None:
+                        by_id[key]["repair_requested"] = True
+                        sent = "submitted_at" in recovery["send_input"]
+                        by_id[key]["repair_sent"] = sent
+                        if not sent and _now() - recovery["send_input"]["ready_at"] >= 120:
+                            by_id[key]["check_delivery"] = True
+                    if by_id[key]["state"] == "queued" and by_id[key]["attempts"] == attempt["number"]:
+                        for mode in ("retry_same", "defer_fallback"):
+                            if mode in recovery:
+                                by_id[key]["retry_at"] = recovery[mode]["ready_at"]
+                if attempt["outcome"] == DATA_REQUEST:
+                    request = requests.get((key, attempt["number"]))
+                    if request:
+                        attempt["data_access"] = {field: request[field] for field in
+                                                 ("request_id", "dataset_id", "decision", "decided_at")}
+                        if request["decision"] is None and by_id[key]["state"] == "blocked":
+                            by_id[key][DATA_REQUEST] = attempt["data_access"]
                 if attempt["ended"] is None and key in blocks:
                     by_id[key]["interrupt_required"] = True
                     attempt["interrupt_required"] = True
                     attempt["dependency_blocks"] = blocks[key]
+            # Keep old receipts intact without presenting them as questions for the user.
+            for job in jobs:
+                if job["state"] == "blocked" and DATA_REQUEST not in job:
+                    job["state"] = "legacy_blocked"
             if db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dependency_reports'"
             ).fetchone():
@@ -837,18 +1199,33 @@ class Queue:
                 for task, reason, held_at in db.execute("SELECT task,reason,held_at FROM task_holds"):
                     if task in held:
                         held[task].update(hold_reason=reason, held_at=held_at)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hold_reviews'").fetchone():
+                for row in db.execute("SELECT * FROM hold_reviews"):
+                    by_id[row["task"]]["former_hold"] = dict(row)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_decisions'").fetchone():
+                for row in db.execute("SELECT * FROM review_decisions"):
+                    by_id[row["task"]]["review_decision"] = dict(row)
             last = db.execute("SELECT value FROM meta WHERE key='last_report'").fetchone()
             return {
                 "revision": _meta(db, "revision"),
                 "counts": dict(Counter(j["state"] for j in jobs)),
+                "pending_data_access": [
+                    {"task": j["id"], "dataset_id": j[DATA_REQUEST]["dataset_id"],
+                     "request_id": j[DATA_REQUEST]["request_id"]}
+                    for j in jobs if DATA_REQUEST in j
+                ],
                 "jobs": jobs,
                 "active": [a for a in history if a["ended"] is None],
-                "failures": [a for a in history if a["outcome"] in RETRYABLE | {"blocked"}],
+                "access_waits": [a for a in history if a["outcome"] == DATA_REQUEST],
+                "pending_review": [j["id"] for j in jobs if j["state"] == "review"],
+                "failures": [a for a in history if a["outcome"] in RETRYABLE | TERMINAL | {"unclassified"}],
                 "next_report_utc_epoch": int(last[0] if last else _meta(db, "created"))
                 + REPORT_HOURS * 3600,
             }
 
     def report(self, force=False) -> dict:
+        from .recovery_report import legacy_lines, recovery_lines
+
         snapshot = self.status()
         now = _now()
         if not force and now < snapshot["next_report_utc_epoch"]:
@@ -878,6 +1255,15 @@ class Queue:
         for job in snapshot["jobs"]:
             track = TRACK_LABELS.get(job["track"], "탐색")
             lines.append(f"- {job['id']} ({job['state']}) [{track}] {job['summary'] or ''}")
+        if snapshot["pending_data_access"]:
+            lines.extend(["", "## 사용자 데이터 접근 확인 대기", ""])
+            for pending in snapshot["pending_data_access"]:
+                lines.append(f"- {pending['task']} · {pending['dataset_id']} · {pending['request_id']}")
+        start = snapshot["next_report_utc_epoch"] - REPORT_HOURS * 3600
+        with self._transaction() as db:
+            lines.extend(recovery_lines(db, start, now))
+        lines.extend(legacy_lines(self.root, snapshot["failures"],
+                                  (j for j in snapshot["jobs"] if "former_hold" in j), start, now))
         lines.extend(["", "## 중단 및 대체 호출", ""])
         for attempt in snapshot["failures"]:
             lines.append(

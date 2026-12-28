@@ -9,6 +9,7 @@ from datetime import datetime
 
 from .policy import (
     ASTRA,
+    DATA_REQUEST,
     FABLE,
     OPUS,
     ROLES,
@@ -199,11 +200,29 @@ def route_for(db, ledger, task: str, role: str, *, first_claim=False) -> list | 
     return routes.get(role)
 
 
+def route_number(db, task: str, number: int) -> int:
+    """Only a change of model advances the route, even over a process restart."""
+    if number == 1:
+        return 1
+    pauses = db.execute(
+        "SELECT count(*) FROM attempts WHERE task=? AND number<? AND outcome=?",
+        (task, number, DATA_REQUEST),
+    ).fetchone()[0]
+    repeats = 0
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempt_recovery'").fetchone():
+        repeats = db.execute("""SELECT count(*) FROM attempts a
+            JOIN attempt_recovery r ON r.ticket=a.ticket
+            WHERE a.task=? AND a.number<? AND r.action='retry_same' AND a.outcome='failed'""",
+            (task, number)).fetchone()[0]
+    return number - pauses - repeats
+
+
 def can_retry(db, role: str, attempt: sqlite3.Row, *, ledger=None) -> bool:
     if ledger is None:
         ledger = load(db)
     steps = route_for(db, ledger, attempt["task"], role)
-    number, model, effort = attempt["number"], attempt["model"], attempt["effort"]
+    number = route_number(db, attempt["task"], attempt["number"])
+    model, effort = attempt["model"], attempt["effort"]
     if steps is None:
         return has_next(role, number, model, effort)
     return 1 <= number < len(steps) and steps[number - 1] == [model, effort]

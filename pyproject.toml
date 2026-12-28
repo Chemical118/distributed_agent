@@ -50,6 +50,17 @@ distributed_agents = "distributed_agents.cli:main"
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
+[tool.setuptools.package-dir]
+"" = "src"
+scripts = "scripts"
+
+[tool.setuptools.cmdclass]
+build_py = "scripts.smoke_wheel.BuildPy"
+install_lib = "scripts.smoke_wheel.WheelInstallLib"
+
+[tool.setuptools.exclude-package-data]
+ag2_research = ["session.md"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["distributed_agents*", "manuscript_figures*", "ag2_research*"]
@@ -59,7 +70,7 @@ exclude = [
 ]
 
 [tool.setuptools.package-data]
-ag2_research = ["session.md"]
+ag2_research = ["coordinator.md"]
 manuscript_figures = ["style.mplstyle"]
 distributed_agents = [
     "corpus/README.md",

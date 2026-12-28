@@ -29,6 +29,7 @@ from ag2_research.policy import (
 )
 from ag2_research.queue import Queue, initialize
 from ag2_research.start import initial_tasks
+from ag2_research.terminal import Terminal
 
 # Expected routes in the absence of model orders, including unpatched legacy work.
 LEGACY = {
@@ -84,6 +85,9 @@ def ids(claims):
 
 class QueueTests(unittest.TestCase):
     def setUp(self):
+        self.read_terminal = self.enterContext(
+            patch("ag2_research.terminal.read_terminal", return_value=Terminal("unknown"))
+        )
         self.queue = self.new_queue()
         self.root = self.queue.root
 
@@ -155,8 +159,7 @@ class QueueTests(unittest.TestCase):
     def test_protect_instructions_and_database(self):
         guide = self.root / "AGENTS.md"
         guide.write_text("local edits")
-        with self.assertRaisesRegex(ValueError, "local project instructions"):
-            initialize(self.root, "1" * 40)
+        initialize(self.root, "1" * 40)
         self.assertEqual(guide.read_text(), "local edits")
         target = self.root.parent / "unexpected"
         target.write_text("original")
@@ -248,7 +251,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.queue.claim(16), [])
         self.finish(running[0])
         self.assertEqual(ids(self.queue.claim(16)), ["survey-16"])
-        self.queue.fail(running[1]["ticket"], "blocked", "access condition")
+        self.queue.await_data_access(running[1]["ticket"], dataset_id="sample", request_id="ask")
         self.assertEqual(ids(self.queue.claim(16)), ["survey-17"])
         for claim in running[2:5]:
             self.finish(claim)
@@ -335,9 +338,11 @@ class QueueTests(unittest.TestCase):
                     self.assertNotIn(claim["ticket"], tickets)
                     tickets.add(claim["ticket"])
                     if i == len(steps):
+                        self.read_terminal.return_value = Terminal("returned", "turn")
                         self.assertEqual(self.finish(claim)["state"], "done")
                     else:
                         self.queue.bind(claim["ticket"], f"try-{i}-{role}")
+                        self.read_terminal.return_value = Terminal("refused", "turn")
                         failure = self.queue.fail(claim["ticket"], "refused", "mock")
                         self.assertEqual(failure["state"], "queued")
                     with self.assertRaises(ValueError):
@@ -397,13 +402,13 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(self.queue.claim(), [])
         self.assertEqual(self.queue.status()["counts"], {"done": 3})
 
-    def test_blocked_second_sonnet_never_requeues(self):
+    def test_second_sonnet_waiting_for_access_does_not_advance_to_fable(self):
         self.queue.add([spec("access", "survey")])
         (first,) = self.queue.claim()
         self.queue.fail(first["ticket"], "invalid", "bad result")
         (second,) = self.queue.claim()
         self.assertEqual(
-            self.queue.fail(second["ticket"], "blocked", "authorization required")["state"],
+            self.queue.await_data_access(second["ticket"], dataset_id="dataset1", request_id="request1")["state"],
             "blocked",
         )
         self.assertEqual(self.queue.claim(), [])
@@ -481,9 +486,37 @@ class QueueTests(unittest.TestCase):
     def test_no_retry_on_access_block(self):
         self.queue.add([spec()])
         (claim,) = self.queue.claim()
-        self.queue.fail(claim["ticket"], "blocked", "access condition")
+        self.queue.await_data_access(claim["ticket"], dataset_id="dataset1", request_id="request1")
+        self.read_terminal.assert_not_called()
         self.assertEqual(self.queue.claim(), [])
-        self.assertEqual(self.queue.status()["counts"], {"blocked": 1})
+        status = self.queue.status()
+        self.assertEqual(status["counts"], {"blocked": 1})
+        self.assertEqual(status["pending_data_access"], [
+            {"task": "a", "dataset_id": "dataset1", "request_id": "request1"}
+        ])
+
+    def test_bound_access_wait_requires_a_returned_or_aborted_turn(self):
+        self.queue.add([spec()])
+        (claim,) = self.queue.claim()
+        ticket = claim["ticket"]
+        self.queue.bind(ticket, "reader")
+        before = self.queue.status()
+        for event in (
+            Terminal("unknown"), Terminal("running", "turn"), Terminal("refused", "turn"),
+            Terminal("service", "turn", 503), Terminal("unknown", "turn", 401),
+        ):
+            with self.subTest(event=event):
+                self.read_terminal.return_value = event
+                with self.assertRaises(ValueError):
+                    self.queue.await_data_access(ticket, dataset_id="sample", request_id="ask")
+                self.assertEqual(self.queue.status(), before)
+        self.read_terminal.return_value = Terminal("aborted", "turn")
+        self.assertEqual(
+            self.queue.await_data_access(ticket, dataset_id="sample", request_id="ask"),
+            {"id": "a", "state": "blocked"},
+        )
+        self.read_terminal.assert_called_with(self.root, "reader")
+        self.assertEqual(self.queue.claim(), [])
 
     def test_hold_cli_preserves_retries_and_excludes_both_claim_paths(self):
         def cli(*args):
@@ -526,7 +559,7 @@ class QueueTests(unittest.TestCase):
         self.queue.add([spec(name) for name in (*names, "waiting")])
         live, blocked, done, negative, failed = self.queue.claim(5)
         self.queue.bind(live["ticket"], "running-agent")
-        self.queue.fail(blocked["ticket"], "blocked", "access condition")
+        self.queue.await_data_access(blocked["ticket"], dataset_id="dataset1", request_id="request1")
         self.finish(done)
         self.finish(negative, disposition="negative")
         self.queue.fail(failed["ticket"], "failed", "first failure")
@@ -635,20 +668,29 @@ class QueueTests(unittest.TestCase):
                     self.queue.add([spec("bad", **{field: value})])
         self.assertEqual(self.queue.status()["counts"], {"active": len(types)})
 
-    def test_access_and_safety_blocks_are_terminal(self):
+    def test_access_words_preserve_each_failure_category_and_fallback(self):
         cases = [
-            ("blocked", "offline"),
-            ("safety", "restriction"),
-            ("access", "restriction"),
             ("failed", "Access denied"),
             ("refused", "provider safety restriction"),
             ("invalid", "Permission denied"),
+            ("interrupted", "자료 접근 제한 없음"),
+            ("timeout", "provider 401 Unauthorized"),
         ]
         self.queue.add(batch("data_discovery", len(cases)))
-        for item, (cause, detail) in zip(self.queue.claim(16), cases, strict=True):
-            self.assertEqual(self.queue.fail(item["ticket"], cause, detail)["state"], "blocked")
-        self.assertEqual(Queue(self.root).claim(16), [])
-        self.assertEqual({f["outcome"] for f in self.queue.status()["failures"]}, {"blocked"})
+        first = self.queue.claim(16)
+        for item, (cause, detail) in zip(first, cases, strict=True):
+            self.assertEqual(self.queue.fail(item["ticket"], cause, detail)["state"], "queued")
+        status = self.queue.status()
+        self.assertEqual(status["pending_data_access"], [])
+        self.assertEqual(status["access_waits"], [])
+        self.assertEqual(
+            [(a["ticket"], a["outcome"], a["detail"]) for a in status["failures"]],
+            [(item["ticket"], *case) for item, case in zip(first, cases, strict=True)],
+        )
+        retries = Queue(self.root).claim(16)
+        self.assertEqual(ids(retries), ids(first))
+        for retry in retries:
+            self.check_receipt(retry, 2, SONNET_55, "xhigh")
 
     def test_migrated_seed_ids_preserved(self):
         for revision in ("v5_revision", "v6_revision"):

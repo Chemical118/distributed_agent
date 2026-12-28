@@ -250,13 +250,31 @@ class OrderTests(unittest.TestCase):
         self.fail(self.claim("plain", 1, SONNET), "failed")
         self.assertEqual(self.queue.status()["counts"], {"failed": 3})
 
-    def test_blocked_work_never_requeues_even_after_an_order_change(self):
+    def test_order_change_preserves_access_wait_and_original_route_after_grant(self):
         self.queue.record_order(INITIAL)
         self.queue.add([job("access")])
-        self.fail(self.claim("access", 1, OPUS), "blocked", "blocked")
+        opus = self.claim("access", 1, OPUS)
+        self.queue.await_data_access(opus["ticket"], dataset_id="source", request_id="ask")
         self.queue.record_order(order(28, {"reading": [[SONNET, "xhigh"], [ASTRA, "high"]]}))
         self.assertEqual(self.queue.claim(), [])
         self.assertEqual(self.queue.status()["counts"], {"blocked": 1})
+        self.queue = Queue(self.root)
+        self.assertEqual(self.queue.resolve_data_access("ask", "source", "granted")["changed"], ["access"])
+        resumed = self.claim("access", 2, OPUS)
+        self.assertNotEqual(resumed["ticket"], opus["ticket"])
+        status = self.queue.status()
+        self.assertEqual(status["pending_data_access"], [])
+        self.assertEqual(status["failures"], [])
+        wait, = status["access_waits"]
+        self.assertEqual((wait["ticket"], wait["number"], wait["model"], wait["outcome"]),
+                         (opus["ticket"], 1, OPUS, "user_data_request"))
+        access = wait["data_access"]
+        self.assertEqual((access["request_id"], access["dataset_id"], access["decision"]),
+                         ("ask", "source", "granted"))
+        self.assertIsNotNone(access["decided_at"])
+        self.fail(resumed, "queued", "refused")
+        self.claim("access", 3, ASTRA, "high")
+        self.assertEqual([a["ticket"] for a in self.queue.status()["failures"]], [resumed["ticket"]])
 
     def test_v6_order_complete_standalone_and_after_v5(self):
         self.assertEqual(V6["id"], "user-20261228-0109")

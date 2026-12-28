@@ -560,6 +560,164 @@ class UsageLedgerTests(unittest.TestCase):
                          [("parallel-opus-member", 1, 42), ("source", 4, 168)])
         self.assert_private()
 
+    def test_dist_attempt_outcomes_and_costs(self):
+        # Each attempt has two metered steps. Unknown outcomes must stay private.
+        cases = [
+            ("blocked", 1, 1), ("user_data_request", 0, 0),
+            ("access", 1, 0), ("safety", 1, 0), ("unclassified", 1, 0),
+            ("failed", 1, 0), ("refused", 1, 0), ("invalid", 1, 0),
+            ("interrupted", 1, 0), ("timeout", 1, 0),
+            ("report", 0, 0), ("negative", 0, 0), ("candidate", 0, 0),
+            ("done", 0, 0), ("completed", 0, 0), (PRIVATE, 0, 0),
+        ]
+        jobs = sqlite3.connect(self.jobs)
+        self.addCleanup(jobs.close)
+        with jobs:
+            jobs.execute("CREATE TABLE attempts(agent TEXT UNIQUE, task TEXT, number INTEGER, outcome TEXT)")
+            for i, (outcome, _, _) in enumerate(cases):
+                tid = f"worker-{i}"
+                self.add(tid).write_bytes(line(record()) + line(record(MIDNIGHT)))
+                jobs.execute("INSERT INTO attempts VALUES(?, ?, 1, ?)", (tid, tid, outcome))
+        self.sync(session="ag_toy_dist_run", jobs=self.jobs)
+        for i, (outcome, failed, blocked) in enumerate(cases):
+            with self.subTest(outcome=outcome):
+                row = self.db.execute("""SELECT outcome, attempts, requests, cost_tokens,
+                    failed_attempts, failed_cost_tokens, blocked_attempts, blocked_cost_tokens
+                    FROM usage_task_cost JOIN usage_threads USING(session,task)
+                    WHERE task=?""", (f"worker-{i}",)).fetchone()
+                self.assertEqual(tuple(row), (None if outcome == PRIVATE else outcome, 1, 2, 84,
+                                              failed, 84 * failed, blocked, 84 * blocked))
+                for name in ("data_request", "access", "safety", "unclassified"):
+                    matches = int(("user_data_request" if name == "data_request" else name) == outcome)
+                    totals = self.db.execute(f"""SELECT {name}_attempts,{name}_cost_tokens
+                        FROM usage_task_cost WHERE task=?""", (f"worker-{i}",)).fetchone()
+                    self.assertEqual(tuple(totals), (matches, 84 * matches))
+        self.assert_private()
+
+    def test_dist_resumes_preserve_usage_and_real_retries_across_pauses(self):
+        jobs = sqlite3.connect(self.jobs)
+        self.addCleanup(jobs.close)
+        with jobs:
+            jobs.execute("CREATE TABLE attempts(agent TEXT UNIQUE, task TEXT, number INTEGER, outcome TEXT)")
+            jobs.executemany("INSERT INTO attempts VALUES(?,?,?,?)", [
+                ("wait", "first", 1, "user_data_request"),
+                ("wait-again", "first", 2, "user_data_request"),
+                ("resume", "first", 3, "failed"),
+                ("fallback", "first", 4, "report"),
+                (None, "second", 1, "user_data_request"),
+                ("no-bound-predecessor", "second", 2, "report"),
+                ("failed", "third", 1, "failed"),
+                ("retry", "third", 2, "report"),
+            ])
+        self.add("wait").write_bytes(line(record(BEFORE)) + line(record()))
+        self.add("wait-again")
+        for tid in ("resume", "fallback", "no-bound-predecessor", "failed", "retry"):
+            self.add(tid).write_bytes(line(record(MIDNIGHT)))
+        self.sync(session="ag_toy_dist_run", jobs=self.jobs)
+        query = """SELECT task, attempts, retries, failed_attempts, data_request_attempts,
+                   requests, cost_tokens, failed_cost_tokens, data_request_cost_tokens
+                   FROM usage_task_cost ORDER BY task"""
+        expected = [("first", 4, 1, 1, 2, 4, 168, 42, 84), ("second", 1, 0, 0, 0, 1, 42, 0, 0),
+                    ("third", 2, 1, 1, 0, 2, 84, 42, 0)]
+        self.assertEqual(self.rows(query), expected)
+        self.assertEqual(self.rows("SELECT attempt FROM usage_events WHERE thread='resume'"), [(3,)])
+        self.assertEqual(self.rows("SELECT sum(requests),sum(cost_tokens) FROM usage_12h"), [(7, 294)])
+        with self.codex:
+            self.codex.execute("DELETE FROM thread_spawn_edges WHERE child_thread_id='wait-again'")
+        changes = self.db.total_changes
+        for queue in (None, self.jobs):
+            stats = self.sync(session="ag_toy_dist_run", jobs=queue)
+            self.assertEqual(stats["bytes_read"], 0)
+            self.assertEqual(self.rows(query), expected)
+            self.assertEqual(self.db.total_changes, changes)
+        self.assert_private()
+
+    def test_dist_receipts_closing_after_thread_removal_do_not_reprice_usage(self):
+        self.add("early").write_bytes(line(record()))
+        self.add("late").write_bytes(line(record(MIDNIGHT)))
+        jobs = sqlite3.connect(self.jobs)
+        self.addCleanup(jobs.close)
+        with jobs:
+            jobs.executescript("""
+                CREATE TABLE attempts(agent TEXT UNIQUE,task TEXT,number INTEGER,outcome TEXT);
+                INSERT INTO attempts VALUES('early','job',1,NULL);""")
+        self.sync(session="ag_toy_dist_run", jobs=self.jobs)
+        with self.codex:
+            self.codex.execute("DELETE FROM thread_spawn_edges")
+        with jobs:
+            jobs.execute("UPDATE attempts SET outcome='user_data_request'")
+            jobs.execute("INSERT INTO attempts VALUES('late','job',2,'unclassified')")
+        stats = self.sync(session="ag_toy_dist_run", jobs=self.jobs)
+        self.assertEqual((stats["bytes_read"], stats["rollout_added"]), (0, 0))
+        query = """SELECT attempts,retries,failed_attempts,failed_cost_tokens,unclassified_attempts,
+                          data_request_attempts,cost_tokens FROM usage_task_cost"""
+        self.assertEqual(self.rows(query), [(2, 0, 1, 42, 1, 1, 84)])
+        # First upgrade without a queue must recover a pause from the v7 bindings.
+        self.db.execute("DROP TABLE usage_dist_resumes")
+        self.sync(session="ag_toy_dist_run")
+        self.assertEqual(self.rows(query), [(2, 0, 1, 42, 1, 1, 84)])
+
+    def test_persistent_v7_view_and_schema_untouched(self):
+        self.sync()
+        query = "SELECT name,sql FROM sqlite_master WHERE type='view' ORDER BY name"
+        views = self.rows(query)
+        version = self.rows("PRAGMA schema_version")
+        sql = dict(views)["usage_task_cost"]
+        self.assertIn("t.outcome IN ('failed','refused','invalid','interrupted','timeout','blocked')", sql)
+        self.assertNotIn("user_data_request", sql)
+        self.assertFalse(self.rows("SELECT name FROM sqlite_master WHERE name LIKE 'usage_dist_%'"))
+        self.sync()
+        self.assertEqual(self.rows("PRAGMA schema_version"), version)
+        self.assertEqual(self.rows(query), views)
+        # An older installation may have the same v7 logic with different SQL
+        # formatting. No dist migration may recreate an ag_toy view.
+        self.db.execute("DROP VIEW usage_task_cost")
+        self.db.execute(sql.replace("t.attempt > 1", "t.attempt>1"))
+        views = self.rows(query)
+        version = self.rows("PRAGMA schema_version")
+        self.sync()
+        self.assertEqual(self.rows("PRAGMA schema_version"), version)
+        self.sync(session="ag_toy_dist_run")
+        self.assertEqual(self.rows(query), views)
+
+    def test_upgrade_view_with_legacy_blocked_columns_once(self):
+        self.add("request").write_bytes(line(record()))
+        self.add("empty")
+        jobs = sqlite3.connect(self.jobs)
+        self.addCleanup(jobs.close)
+        with jobs:
+            jobs.execute("CREATE TABLE attempts(agent TEXT UNIQUE, task TEXT, number INTEGER, outcome TEXT)")
+            jobs.executemany("INSERT INTO attempts VALUES(?, 'fixture', ?, ?)",
+                             [("request", 1, "user_data_request"), ("empty", 2, "access")])
+        self.sync(session="ag_toy_dist_run", jobs=self.jobs)
+        self.db.execute("DROP VIEW usage_task_cost")
+        old_failed = "t.outcome IN ('failed','refused','invalid','interrupted','timeout','blocked')"
+        self.db.execute(f"""CREATE VIEW usage_task_cost AS
+            SELECT session, task, t.role, t.topic, t.track,
+            count(DISTINCT thread) AS attempts,
+            count(DISTINCT CASE WHEN t.attempt > 1 THEN thread END) AS retries,
+            count(DISTINCT CASE WHEN {old_failed} THEN thread END) AS failed_attempts,
+            count(event_key) AS requests, {usage_ledger._TOTALS},
+            count(DISTINCT CASE WHEN t.outcome='blocked' THEN thread END) AS blocked_attempts,
+            coalesce(sum(CASE WHEN {old_failed} THEN cost_tokens END), 0) AS failed_cost_tokens,
+            coalesce(sum(CASE WHEN t.outcome='blocked' THEN cost_tokens END), 0) AS blocked_cost_tokens
+            FROM usage_threads t LEFT JOIN usage_events e USING(session,thread,task)
+            WHERE task IS NOT NULL GROUP BY session,task,t.role,t.topic,t.track""")
+        totals = """SELECT failed_attempts, blocked_attempts, failed_cost_tokens, blocked_cost_tokens
+                    FROM usage_task_cost"""
+        self.assertEqual(self.rows(totals), [(0, 0, 0, 0)])
+        changes = self.db.total_changes
+        stats = self.sync(session="ag_toy_dist_run", jobs=self.jobs)
+        self.assertEqual((stats["bytes_read"], stats["rollout_added"]), (0, 0))
+        self.assertEqual(self.rows(totals), [(1, 0, 0, 0)])
+        self.assertEqual(self.rows("""SELECT retries, data_request_attempts, data_request_cost_tokens,
+                                  access_attempts, access_cost_tokens, cost_tokens FROM usage_task_cost"""),
+                         [(0, 1, 42, 1, 0, 42)])
+        version = self.rows("PRAGMA schema_version")
+        self.sync(session="ag_toy_dist_run", jobs=self.jobs)
+        self.assertEqual(self.rows("PRAGMA schema_version"), version)
+        self.assertEqual(self.db.total_changes, changes)
+
     def test_repair_installed_view_and_count_blocked_costs_once(self):
         self.add("blocked").write_bytes(line(record()) + line(record(MIDNIGHT)))
         self.add("empty")

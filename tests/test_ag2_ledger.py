@@ -16,7 +16,7 @@ import ledger
 
 class ReportingTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)
         self.addCleanup(temporary.cleanup)
         self.home = Path(temporary.name).resolve()
         self.work = self.home / "95_genome_research"
@@ -60,6 +60,80 @@ class ReportingTests(unittest.TestCase):
         self.assertEqual(self.refresh(43200)["report"], "20260102-1650.md")
         self.assertEqual(self.refresh(74000)["report"], "20260102-1650.md")
         self.assertEqual(sorted(self.base.rglob("*")), [self.file.parent, self.file])
+
+    def test_report_counts_failed_attempts_once_and_only_costs_in_window(self):
+        # A read-only pre-migration report has usage_threads but no resume table.
+        fixture = self.refresh()
+        outcomes = ("blocked", "user_data_request", "access", "safety", "failed", "negative", "report")
+        with closing(ledger.connect(self.folder / "index.sqlite3")) as db:
+            db.executemany("""INSERT INTO usage_threads
+                (session,root_thread,thread,kind,role,topic,task,attempt,outcome)
+                VALUES (?,'other',?,'child','analysis','job','job',?,?)""",
+                [(ledger.D, outcome, i, outcome) for i, outcome in enumerate(outcomes, 1)])
+            steps = [(outcome, -1, 10) for outcome in outcomes]
+            steps.extend([("user_data_request", -2, 7), ("safety", 0, 100)])
+            db.executemany("""INSERT INTO usage_records
+                (session,thread,event_key,ts_ms,input_tokens,read_tokens,write_tokens,output_tokens,reasoning_tokens)
+                VALUES (?,?,?,?,?,0,0,0,0)""",
+                [(ledger.D, thread, str(i), self.instant * 1000 + offset, cost)
+                 for i, (thread, offset, cost) in enumerate(steps)])
+            db.execute("PRAGMA query_only=ON")
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='usage_dist_resumes'").fetchone())
+            body = ledger.report(db, ledger.D, self.instant, fixture["index"], fixture["sync"])
+        self.assertIn("대기열 재시도 5개, 실패한 시도 4개, 실패한 시도에 기록된 비교 토큰 40.", body)
+        self.assertIn("자료 요청 대기 1개(17토큰)", body)
+        self.assertIn("합하면 77토큰", body)
+
+    def test_dist_report_counts_only_metered_attempts_in_window_and_preserves_v7(self):
+        persistent = self.refresh()
+        archived = self.folder / "reports" / persistent["report"]
+        original = archived.read_bytes()
+        self.assertIn("실패·차단된 시도", original.decode())
+        self.assertNotIn("자료 요청 대기", original.decode())
+        base = self.work / "research/ag2_output_discover_dist"
+        (base / "database").mkdir(parents=True)
+        attempts = [
+            ("blocked", "old", 1, "blocked"), ("access", "access", 1, "access"),
+            ("safety", "safety", 1, "safety"), ("unknown", "unknown", 1, "unclassified"),
+            ("wait", "ask", 1, "user_data_request"), ("resumed", "ask", 2, "report"),
+            ("failed", "fallback", 1, "failed"), ("retry", "fallback", 2, "negative"),
+            ("earlier", "later", 1, "user_data_request"), ("later", "later", 2, "report"),
+            ("unmetered", "unmetered", 1, "unclassified"),
+        ]
+        with closing(sqlite3.connect(base / "database/jobs.sqlite3")) as db, db:
+            db.executescript("""CREATE TABLE tasks(id TEXT PRIMARY KEY,state,spec,result);
+                CREATE TABLE attempts(agent TEXT UNIQUE, task, number, outcome);""")
+            db.executemany("INSERT INTO attempts VALUES(?,?,?,?)", attempts)
+            db.executemany("INSERT INTO tasks VALUES(?,?,?,NULL)",
+                           [(task, "review" if outcome == "unclassified" else "failed",
+                             json.dumps(dict(role="analysis"))) for _, task, number, outcome in attempts
+                            if number == 1])
+        earlier = -ledger.PERIOD * 1000 - 1
+        with closing(sqlite3.connect(self.home / ".codex/state_5.sqlite")) as db, db:
+            db.execute("INSERT INTO threads VALUES('other',?)", (str(self.home / ".opencodex/usage.jsonl"),))
+            for tid, *_ in attempts:
+                path = self.home / (tid + ".jsonl")
+                steps = {"earlier": [(earlier, 13)], "unmetered": [],
+                         "wait": [(-1, 10), (-2, 7)], "unknown": [(-1, 10), (-3, 3)],
+                         "safety": [(-1, 10), (0, 100)]}.get(tid, [(-1, 10)])
+                path.write_text("".join(json.dumps(dict(type="token_usage_record",
+                    timestamp=self.instant * 1000 + offset, payload=dict(usage=dict(input_tokens=cost))))
+                    + "\n" for offset, cost in steps))
+                db.execute("INSERT INTO threads VALUES(?,?)", (tid, str(path)))
+                db.execute("INSERT INTO thread_spawn_edges VALUES('other',?)", (tid,))
+        folder = base / "checkpoints/ag2-ledger"
+        ledger.sync(self.work, self.home, ledger.D, self.instant)
+        body = (folder / "latest.md").read_text()
+        self.assertIn("합하면 100토큰", body)
+        self.assertIn("대기열 재시도 1개, 실패한 시도 5개, 실패한 시도에 기록된 비교 토큰 53.", body)
+        self.assertIn("자료 요청 대기 1개(17토큰)", body)
+        self.assertIn("과거 차단 1개(10토큰), 접근 제한 1개(10토큰), 안전 제한 1개(10토큰), 미분류 오류 1개(13토큰)", body)
+        with closing(ledger.connect(folder / "index.sqlite3", readonly=True)) as db:
+            self.assertEqual(db.execute("""SELECT sum(retries),sum(failed_attempts),sum(unclassified_attempts),
+                sum(data_request_attempts),sum(cost_tokens) FROM usage_task_cost""").fetchone(), (1, 6, 2, 2, 213))
+        self.assertEqual(ledger.sync(self.work, self.home, ledger.D, self.instant)["revisions"], [])
+        self.assertEqual(self.refresh()["revisions"], [])
+        self.assertEqual(archived.read_bytes(), original)
 
     def test_evidence_binding_no_double_count_no_cross_read(self):
         self.refresh()

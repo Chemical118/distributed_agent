@@ -28,7 +28,7 @@ python -I -B "$ledger" find "$session" CAGE
 
 ## 질문과 자료
 
-1. 처음 시작할 때 `find`나 자기 연구의 기존 기록에서 관련 질문·자료와 보류·음성 결정을 찾는다. 같은 주제를 다시 열 때에는 바뀐 근거를 명시한다. Persistent는 기존 작업 흐름에서 자연스럽게 남기는 README와 결과를 계속 사용한다. 분산은 새 과제에 [질문과 자료 필드](../../src/ag2_research/session.md)를 넣는다.
+1. 처음 시작할 때 `find`나 자기 연구의 기존 기록에서 관련 질문·자료와 보류·음성 결정을 찾는다. 같은 주제를 다시 열 때에는 바뀐 근거를 명시한다. Persistent는 기존 작업 흐름에서 자연스럽게 남기는 README와 결과를 계속 사용한다. 분산은 새 과제에 [질문과 자료 필드](../../src/ag2_research/coordinator.md)를 넣는다.
 2. 자동 색인은 본문 전체를 DB로 복제하지 않는다. `index.sqlite3`의 research_topics, research_topic_sources, research_dependencies, research_documents로 원문 위치와 의존 관계를 찾는다. research_datasets와 research_dataset_links는 문헌 언급, 과제 선언, 목록, 증거 연결, 메인 보완을 구별한다. 중복이나 출처가 불명확하면 미상으로 남긴다. 자료를 언급하거나 접근할 수 있다는 사실만으로 분석·학습을 실행했다고 간주하지 않는다.
 3. 필요한 경우 해당 세션 원장 디렉터리의 `research_ledger.json`에 주제·자료 메타데이터를 보완한다. 실제 질문과 비교, 자료 용도, 접근·중복·학습 허용 여부, 근거가 바뀔 조건을 기록한다. 공개 메타데이터만 사용한다. [허용 필드와 예제](research_ledger.py)를 참고한다. 신규 기록은 다음 동기화에 반영된다. 예전 문서를 일괄 수정하지 않는다.
 
@@ -82,6 +82,8 @@ python -I -B "$ledger" decision "$session" receipt.json
     python -I -B ../../distributed_agent/scripts/ag2_workspace/history_review.py --save
 
 각 원본의 현재 상태와 전체 시도의 결과를 따로 대조한다. 정상 완료·음성·완료한 대체 호출·이미 사용된 병렬 결과는 재실행하지 않는다. technical_review는 기술 오류의 원인과 현재 가치, 중복·후속 판단과 이전 권한을 먼저 확인한다. partial은 독립적으로 사용할 수 있는 기존 결과를 검토한다. 제한·보류·미확정은 자동 재개하지 않는다. 이 점검기는 작업을 배정하거나 과거 기록을 수정하지 않는다.
+
+분산 메인은 각 원본의 member_states와 refused_members를 대조한다. legacy_native는 예전 차단·제한으로 저장된 시도의 실제 종료 로그를 확인한 결과다. 접근 대기는 실패에서 제외하고 승인 직후의 재개를 모델 재시도와 구분한다. 기록상 완료된 과제는 근거를 사용하기 전에 실제 산출물을 검증한다. 12시간 보고에 최근 구간과 누적 시도, 미배정 과제와 검토·복구 현황을 나누어 싣는다. 시도 수와 원본 질문 수, 연구 방향에 미친 영향은 따로 설명한다.
 
 ## 해석
 

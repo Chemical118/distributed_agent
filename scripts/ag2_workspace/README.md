@@ -5,15 +5,15 @@
 | 항목 | 위치 |
 |---|---|
 | ag_toy · Astra persistent | [루트 지침](AGENTS.md), [실행 목표](goals/ag_toy.txt), [실행 도구](launch_persistent.sh), [검토 설정](review/reviewers.json), [문헌 설정](review/literature.json) |
-| ag_toy_dist_run · Astra max | [세션 지침](../../src/ag2_research/session.md), [실행 목표](goals/ag_toy_dist_run.txt), [분산 실행기](../ag2_session.sh), [후보 기준](../../EVIDENCE.md) |
+| ag_toy_dist_run · Astra max | [세션 지침](../../src/ag2_research/coordinator.md), [실행 목표](goals/ag_toy_dist_run.txt), [분산 실행기](../ag2_session.sh), [후보 기준](../../EVIDENCE.md) |
 | 배정과 대체 | [사용자 지시와 새 명령 입력](MODEL_ORDERS.md) |
 | 독립성과 평가 | [공동 연구 기준](../ag2_exchange/DIRECTION.md), [두 메인의 교환 형식](../ag2_exchange/README.md), [자정 심사](../ag2_exchange/OPERATIONS.md) |
 | 논문 열람 | [공통 캐시·표 도구](tools/README.md) |
 
-## 실행 중인 v5 또는 v6에서 갱신
+## 기존 분산 세션 갱신
 
-1. 기존 원장과 호스트 지침을 백업하고 새 예약만 잠시 보류한다. 기존 메인과 진행 중인 호출을 유지한다. 먼저 [분산 DB 전환](../../AG2.md#migrate-an-existing-run-to-v7)과 모델 명령 등록을 마친다. v5는 지침 설치가 먼저 되면 예전 검증 사본을 만들 수 없다. v6는 배포 당시 검증한 파일과 정책 해시를 먼저 대조한다. v7은 기존 v6 모델 명령을 유지한다.
-2. 아래 설치·검사를 거쳐 실제로 변경한 세션에만 지침과 goals 파일의 목표를 전달한다. v6에서 v7로 전환할 때는 분산 메인만 해당한다. 이미 활성인 목표는 같은 스레드의 목표 본문만 수정하고 예산·상태·사용량을 대조한다. 이미 실행 중인 메인을 재시작하지 않는다.
+1. 기존 원장과 호스트 지침을 백업하고 새 예약만 잠시 보류한다. 기존 메인과 진행 중인 호출을 유지한다. 먼저 [분산 DB 전환](../../AG2.md#migrate-an-existing-run)과 모델 명령 등록을 마친다. v5는 지침 설치가 먼저 되면 예전 검증 사본을 만들 수 없다. v6는 배포 당시 검증한 파일과 정책 해시를 먼저 대조한다. 현재 검사기는 v8이고 역할 프로필은 v7 그대로 사용한다.
+2. 기존 dist만 갱신할 때에는 저장소 루트에서 `python -I -B scripts/ag2_workspace/install.py --dist-only`와 같은 명령에 `--check`를 추가한 검사를 사용한다. 공용 설치, persistent 설정 변경, 서비스 재등록은 생략한다. 실제로 변경한 세션에만 지침과 goals 파일의 목표를 전달한다. 이번 변경은 분산 메인만 해당한다. 이미 활성인 목표는 같은 스레드의 목표 본문만 수정하고 예산·상태·사용량을 대조한다. 이미 실행 중인 메인을 재시작하지 않는다.
 3. 분산 연구 디렉터리에서 새 정책을 봉인하고 입출력 검사를 수행한다. 별도 실행 중인 보고기를 새 코드로 갱신한다. 새 배정표와 병렬 예약 방식을 확인한 다음 새 예약을 재개한다. 로컬 원장은 [통계와 기록](LEDGER.md)을 따른다.
 
 ## 초기 배치
@@ -60,7 +60,7 @@ systemctl --user list-timers ag2-exchange.timer ag2-daily-review.timer ag2-ledge
 
 ## 보류와 과거 입력 검사
 
-- 더 배정하지 않기로 결정한 대기 건만 `python -B -m ag2_research hold ID [ID ...] --reason "근거 기록"`으로 전환한다. `status`는 일반 대기와 보류를 나누고 최초 사유와 시각을 보여 준다. 보류는 일괄 배정과 ID 지정 배정에서 모두 빠진다. 실행 중·차단·종료·알 수 없는 ID가 섞이면 배치 전체가 취소된다.
-- 설치와 v7 초기화 또는 업그레이드 뒤 분산 폴더에서 배포본과 설치된 코드, 이전 정책의 체크섬을 확인한다. `python -B checkpoints/audit-policy-v7.py --init-policy`로 정책 목록을 한 번 고정한다. 이후 검사는 `python -B checkpoints/audit-policy-v7.py`를 사용한다. 이전 검사 파일과 해시 목록, 원장에 등록한 입력과 결과는 유지한다. 이전 버전의 세션 지침과 프로필은 업그레이드 사본에서 검사한다. 현재 지침과 프로필은 현행 정책 파일의 별도 체크섬으로 검사한다.
+- 더 배정하지 않기로 결정한 대기 건만 `python -B -m ag2_research hold ID [ID ...] --reason "근거 기록"`으로 전환한다. `status`는 일반 대기와 보류를 나누고 최초 사유와 시각을 보여 준다. 보류는 일괄 배정과 ID 지정 배정에서 모두 빠진다. 실행 중·차단·종료·알 수 없는 ID가 섞이면 배치 전체가 취소된다. 사용자 승인 후 [검토 절차](../../AG2.md#review-without-assigning-work)를 적용한 과제는 이력과 함께 review로 전환된다. 기존 과제가 자동으로 배정되지는 않는다.
+- 설치와 새 세션 초기화 또는 업그레이드 뒤 분산 폴더에서 배포본과 설치된 코드, 이전 정책의 체크섬을 확인한다. `python -B checkpoints/audit-policy-v8.py --init-policy`로 정책 목록을 한 번 고정한다. 이후 검사는 `python -B checkpoints/audit-policy-v8.py`를 사용한다. 이전 검사 파일과 해시 목록, 원장에 등록한 입력과 결과는 유지한다. 이전 버전의 세션 지침과 프로필은 업그레이드 사본에서 검사한다. 현재 분산 운영 지침은 편집 가능하며 승인된 변경은 [운영 이력](MODEL_ORDERS.md)에 기록한다. 역할 프로필, 연구 입력, 산출물은 독립적으로 계속 검사한다.
 - 과거 입력에 근거가 확인된 정정이 있으면 등록 당시와 일치하는 별도 파일을 먼저 확보한다. 기존 기록을 수정하지 않는다. `checkpoints/input-versions-v5.json`은 해당 참조만 명시한 배열이다. 각 항목에 `references`(과제 ID 또는 해시 목록의 상대경로 배열), `input`(원래 경로), `snapshot`(프로젝트 내 원본 사본 경로), `registered`(원본 SHA-256), `current`(검토한 현재 SHA-256), `reason`을 기록한다. 비공개 호스트 지침과 이 목록은 로컬에서만 관리한다.
-- 두 판본의 차이와 대상 참조를 대조한 뒤에만 `python -B checkpoints/audit-policy-v7.py --pin-reviewed SHA256`으로 목록의 검토한 SHA-256을 한 번 등록한다. 전체 검사를 통과해야 등록된다. 이후 일반 검사는 읽기 전용이다. 목록 교체, 등록 사본 유실, 추가 변경, 참조 소실, 다른 과제의 입력·결과 불일치는 계속 오류로 처리한다. 새 변경은 기존 등록값을 바꾸지 않고 별도로 검토한다.
+- 두 판본의 차이와 대상 참조를 대조한 뒤에만 `python -B checkpoints/audit-policy-v8.py --pin-reviewed SHA256`으로 목록의 검토한 SHA-256을 한 번 등록한다. 전체 검사를 통과해야 등록된다. 이후 일반 검사는 읽기 전용이다. 목록 교체, 등록 사본 유실, 추가 변경, 참조 소실, 다른 과제의 입력·결과 불일치는 계속 오류로 처리한다. 새 변경은 기존 등록값을 바꾸지 않고 별도로 검토한다.

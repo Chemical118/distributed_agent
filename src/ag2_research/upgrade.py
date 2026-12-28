@@ -1,4 +1,4 @@
-"""Explicit policy upgrades. Unchanged v2 through v6 projects can migrate live."""
+"""Upgrade the queue while archiving prior guides, receipts and verified inputs."""
 
 from __future__ import annotations
 
@@ -65,12 +65,15 @@ def _unique_fields(pairs: list[tuple]) -> dict:
 def _source_version(original: bytes, live: bool) -> int:
     prior = json.loads(original, object_pairs_hook=_unique_fields)
     version = prior.get("schema") if isinstance(prior, dict) else None
-    if type(version) is not int or version not in (1, 2, 3, 4, 5, 6):
+    if type(version) is not int or version not in (1, 2, 3, 4, 5, 6, 7):
         raise ValueError("unknown project policy")
     # Canonical JSON distinguishes booleans, integers and floats even when
     # Python considers them equal. The database also pins the original bytes.
     policy = encode(prior)
-    if version == 6:
+    if version == 7:
+        if policy != encode(profile()):
+            raise ValueError("expected the unchanged v7 role profile")
+    elif version == 6:
         if policy != encode(v6_profile()):
             raise ValueError("expected the unchanged v6 profile")
     elif version == 5:
@@ -83,7 +86,7 @@ def _source_version(original: bytes, live: bool) -> int:
         if policy != encode(_v3_profile()):
             raise ValueError("expected the unchanged v3 profile")
     elif live and (version != 2 or policy != encode(_v2_profile())):
-        raise ValueError("live migration requires the unchanged v2 through v6 profile")
+        raise ValueError("live migration requires the unchanged v2 through v7 role profile")
     return version
 
 
@@ -108,6 +111,27 @@ def _checkpoint_profile(root: Path, archive: Path, old: str, prior_guide: bytes)
         ):
             raise ValueError("invalid prior checkpoint")
     return original
+
+
+def _preserve_retry_guide(root: Path, archive: Path, contents: bytes) -> None:
+    # The first backup and queue snapshot describe the original attempt.
+    # A later attempt can have its own local edits, even after several rollbacks.
+    checksum = hashlib.sha256(contents).hexdigest()
+    for name in ("installed-guide.md", f"installed-guide-{checksum}.md"):
+        path = inside(root, str((archive / name).relative_to(root)))
+        if path.exists():
+            if not path.is_file() or path.stat().st_nlink != 1:
+                raise ValueError("unsafe installed guide backup")
+            if path.read_bytes() == contents:
+                return
+            continue
+        with tempfile.NamedTemporaryFile(dir=archive) as tmp:
+            tmp.write(contents)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.link(tmp.name, path)
+        return
+    raise ValueError("conflicting installed guide backup")
 
 
 def _archive_workspace(root, stage, db):
@@ -154,7 +178,7 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes, *, live: bool = 
     cfg = inside(root, "config/profile.json")
     data = (json.dumps(profile(), ensure_ascii=False, indent=2) + "\n").encode()
     target_digest = hashlib.sha256(data).hexdigest()
-    instructions = files("ag2_research").joinpath("session.md").read_bytes()
+    instructions = files("ag2_research").joinpath("coordinator.md").read_bytes()
     for path in (cfg, guide, lock_path):
         if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
             raise ValueError("unsafe linked file")
@@ -174,7 +198,7 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes, *, live: bool = 
         if (
             current == new
             and cfg.read_bytes() == data
-            and guide.read_bytes() == instructions
+            and guide.is_file()
             and _meta(db, "profile") == target_digest
         ):
             return {"revision": new, "changed": False}
@@ -186,8 +210,8 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes, *, live: bool = 
         ):
             raise ValueError("drain running jobs before migrating")
         archive = inside(root, f"checkpoints/policy-{old[:12]}-{new[:12]}")
-        # Recover from a process exit between the file renames and SQLite commit.
-        # Accept only our exact old/new bytes and the original database digest.
+        # The published guide is historical evidence. The installed copy may
+        # have approved local edits and gets its own backup on an explicit upgrade.
         recovering = archive.exists()
         original = (
             _checkpoint_profile(root, archive, old, prior_guide) if recovering else cfg.read_bytes()
@@ -196,17 +220,25 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes, *, live: bool = 
         if (
             _meta(db, "profile") != hashlib.sha256(original).hexdigest()
             or cfg.read_bytes() not in (original, data)
-            or guide.read_bytes() not in (prior_guide, instructions)
         ):
             raise ValueError("unknown or locally modified project policy")
-        if version == 6:
-            # A v7 rollout changes only the distributed guide. Validate the
-            # previous seal and leave the persistent workspace guide in place.
-            seal = db.execute("SELECT value FROM meta WHERE key='policy_v6_sha256'").fetchone()
-            manifest = inside(root, "checkpoints/policy-v6.sha256")
-            if seal or manifest.exists():
-                if not seal or hashlib.sha256(manifest.read_bytes()).hexdigest() != seal[0]:
-                    raise ValueError("altered v6 policy seal")
+        # The v8 integrity manifest retains the v7 role schema. Once installed,
+        # later guide revisions share that manifest and its original archive chain.
+        modern = db.execute(
+            "SELECT 1 FROM meta WHERE key IN ('guide_revision','policy_v8_sha256')"
+        ).fetchone()
+        if version == 6 and modern:
+            raise ValueError("inconsistent v6 policy seal history")
+        edition = 8 if modern else version
+        seal = None
+        if edition >= 6:
+            seal = db.execute("SELECT value FROM meta WHERE key=?", (f"policy_v{edition}_sha256",)).fetchone()
+            manifest = inside(root, f"checkpoints/policy-v{edition}.sha256")
+            if edition == 6 or seal or manifest.exists():
+                if not seal or not manifest.is_file():
+                    raise ValueError(f"missing v{edition} policy seal")
+                if hashlib.sha256(manifest.read_bytes()).hexdigest() != seal[0]:
+                    raise ValueError(f"altered v{edition} policy seal")
                 for line in manifest.read_text().splitlines():
                     expected, path = line.split("  ", 1)
                     if path == "AGENTS.md":
@@ -221,10 +253,9 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes, *, live: bool = 
                     else:
                         data_to_check = inside(root, path).read_bytes()
                     if hashlib.sha256(data_to_check).hexdigest() != expected:
-                        raise ValueError(f"altered v6 policy file {path}")
+                        raise ValueError(f"altered v{edition} policy file {path}")
+        local_guide = guide.read_bytes()
         if not recovering:
-            if guide.read_bytes() != prior_guide:
-                raise ValueError("unexpected project instructions")
             with tempfile.TemporaryDirectory(dir=archive.parent) as tmp:
                 stage = Path(tmp)
                 _snapshot(source, stage)
@@ -234,21 +265,28 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes, *, live: bool = 
                     _archive_workspace(root, stage, db)
                 (stage / "profile.json").write_bytes(original)
                 (stage / "AGENTS.md").write_bytes(prior_guide)
+                (stage / "installed-guide.md").write_bytes(local_guide)
                 stage.rename(archive)
+        elif local_guide != instructions:
+            _preserve_retry_guide(root, archive, local_guide)
         last_attempt = db.execute("SELECT COALESCE(MAX(rowid),0) FROM attempts").fetchone()[0]
         try:
             db.execute("UPDATE meta SET value=? WHERE key='profile'", (target_digest,))
             db.execute("UPDATE meta SET value=? WHERE key='revision'", (new,))
-            db.executemany(
-                "INSERT INTO meta VALUES(?, ?)",
-                (
+            if not modern and (version < 7 or seal):
+                db.executemany("INSERT INTO meta VALUES(?, ?)", (
                     (f"v{version}_revision", old),
                     (f"v{version}_last_attempt_rowid", str(last_attempt)),
-                ),
-            )
+                ))
+            if version == 7:
+                boundary = new if edition == 7 and seal else old
+                db.execute("INSERT OR IGNORE INTO meta VALUES('guide_revision',?)", (boundary,))
+                if boundary == old:
+                    # Guide-only updates have no corresponding policy manifest.
+                    db.execute("INSERT INTO meta VALUES(?,?)", (f"guide_archive_{old}", new))
             _replace(guide, instructions)
             _replace(cfg, data)
-            if cfg.read_bytes() != data or guide.read_bytes() != instructions:
+            if cfg.read_bytes() != data:
                 raise ValueError("policy changed during upgrade")
             db.commit()
         except BaseException:
@@ -261,8 +299,7 @@ def upgrade(root: Path, old: str, new: str, prior_guide: bytes, *, live: bool = 
             # Keep queue writers excluded until the files match the old metadata.
             if cfg.read_bytes() != original:
                 _replace(cfg, original)
-            if guide.read_bytes() != prior_guide:
-                _replace(guide, prior_guide)
+            _replace(guide, local_guide)
             db.rollback()
             raise
     return {
@@ -285,4 +322,5 @@ def upgrade_checkout(root: Path, old: str, *, live: bool = False) -> dict:
         raise ValueError("commit changes before upgrading a project")
     new = git("rev-parse", "HEAD").decode().strip()
     git("merge-base", "--is-ancestor", old, new)
-    return upgrade(root, old, new, git("show", f"{old}:src/ag2_research/session.md"), live=live)
+    previous = "coordinator.md" if git("ls-tree", old, "src/ag2_research/coordinator.md") else "session.md"
+    return upgrade(root, old, new, git("show", f"{old}:src/ag2_research/{previous}"), live=live)

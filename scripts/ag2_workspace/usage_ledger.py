@@ -10,10 +10,11 @@ IDs may carry distinct sends (e.g. 529 followed by 200). Compare their normalize
 routing, time, status and usage fields. Rollout response IDs with unchanged
 counts are treated as copies even when restamped or copied to another thread.
 
-In usage_task_cost, blocked_attempts and blocked_cost_tokens are subsets of
-failed_attempts and failed_cost_tokens. Costs include every metered step of
-each bound attempt, while an unmetered failure contributes one attempt and zero
-known tokens.
+In the distributed usage_task_cost, data_request_attempts count pauses. A
+pause retains its usage and its immediate continuation is a resume. Only
+historical blocked outcomes contribute to blocked_attempts. These, access,
+safety and unclassified errors contribute to failed_attempts. Costs include
+every metered step. An unmetered failure contributes zero known tokens.
 
 For distributed tasks, use task_groups.source for each task_groups.task.
 For older parallel-opus-X or parallel-fable-X tasks, require a matching
@@ -83,7 +84,47 @@ _METRICS = ("input_tokens", "read_tokens", "write_tokens", "output_tokens",
 _TOTALS = ", ".join(f"coalesce(sum({k}), 0) AS {k}" for k in _METRICS)
 _COST = """max(0, input_tokens - read_tokens) AS nonread_tokens,
            max(0, input_tokens - read_tokens) + output_tokens AS cost_tokens"""
-_FAILED = "t.outcome IN ('failed','refused','invalid','interrupted','timeout','blocked')"
+_V7_FAILURES = ("failed", "refused", "invalid", "interrupted", "timeout", "blocked")
+_DIST_FAILURES = (*_V7_FAILURES, "access", "safety", "unclassified")
+_OUTCOMES = {"report", "negative", "candidate", "done", "completed", "user_data_request", *_DIST_FAILURES}
+
+# SQLite views cannot bind parameters. Use only the fixed outcome names above.
+V7_FAILED_OUTCOMES_SQL = ",".join(f"'{name}'" for name in _V7_FAILURES)
+FAILED_OUTCOMES_SQL = ",".join(f"'{name}'" for name in _DIST_FAILURES)
+_DIST_RETRY = "t.attempt > 1 AND t.thread NOT IN (SELECT thread FROM usage_dist_resumes)"
+# Older ledgers can identify bound pauses, even outside the reporting period.
+# A full queue sync also covers pauses with no bound agent.
+_BOUND_RESUMES = """SELECT resumed.thread FROM usage_threads paused
+    JOIN usage_threads resumed ON resumed.session=paused.session AND resumed.task=paused.task
+                              AND resumed.attempt=paused.attempt+1
+    WHERE paused.session='ag_toy_dist_run' AND paused.outcome='user_data_request'"""
+_DIST_BREAKDOWN = (("data_request", "user_data_request"), ("access", "access"),
+                   ("safety", "safety"), ("unclassified", "unclassified"))
+
+
+def _outcome_totals(outcomes):
+    return ",\n       ".join(
+        f"count(DISTINCT CASE WHEN t.outcome='{value}' THEN thread END) AS {key}_attempts,\n"
+        f"       coalesce(sum(CASE WHEN t.outcome='{value}' THEN cost_tokens END), 0) AS {key}_cost_tokens"
+        for key, value in outcomes)
+
+
+def _task_cost_select(dist):
+    failures = FAILED_OUTCOMES_SQL if dist else V7_FAILED_OUTCOMES_SQL
+    retry = _DIST_RETRY if dist else "t.attempt > 1"
+    extra = ",\n       " + _outcome_totals(_DIST_BREAKDOWN) if dist else ""
+    return f"""SELECT session, task, t.role, t.topic, t.track,
+       count(DISTINCT thread) AS attempts,
+       count(DISTINCT CASE WHEN {retry} THEN thread END) AS retries,
+       count(DISTINCT CASE WHEN t.outcome IN ({failures}) THEN thread END) AS failed_attempts,
+       count(event_key) AS requests, {_TOTALS},
+       count(DISTINCT CASE WHEN t.outcome='blocked' THEN thread END) AS blocked_attempts,
+       coalesce(sum(CASE WHEN t.outcome IN ({failures}) THEN cost_tokens END), 0) AS failed_cost_tokens,
+       coalesce(sum(CASE WHEN t.outcome='blocked' THEN cost_tokens END), 0) AS blocked_cost_tokens{extra}
+FROM usage_threads t LEFT JOIN usage_events e USING(session,thread,task)
+WHERE task IS NOT NULL GROUP BY session,task,t.role,t.topic,t.track"""
+
+
 _SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS usage_threads (
     session TEXT NOT NULL, root_thread TEXT NOT NULL, thread TEXT NOT NULL,
@@ -124,17 +165,6 @@ FROM usage_records r JOIN usage_threads t USING(session, thread);
 CREATE VIEW IF NOT EXISTS usage_12h AS
 SELECT kst_start, session, kind, role, topic, model, effort, count(*) AS requests, {_TOTALS}
 FROM usage_events GROUP BY kst_start, session, kind, role, topic, model, effort;
-CREATE VIEW IF NOT EXISTS usage_task_cost AS
-SELECT session, task, t.role, t.topic, t.track,
-       count(DISTINCT thread) AS attempts,
-       count(DISTINCT CASE WHEN t.attempt > 1 THEN thread END) AS retries,
-       count(DISTINCT CASE WHEN {_FAILED} THEN thread END) AS failed_attempts,
-       count(event_key) AS requests, {_TOTALS},
-       count(DISTINCT CASE WHEN t.outcome='blocked' THEN thread END) AS blocked_attempts,
-       coalesce(sum(CASE WHEN {_FAILED} THEN cost_tokens END), 0) AS failed_cost_tokens,
-       coalesce(sum(CASE WHEN t.outcome='blocked' THEN cost_tokens END), 0) AS blocked_cost_tokens
-FROM usage_threads t LEFT JOIN usage_events e USING(session,thread,task)
-WHERE task IS NOT NULL GROUP BY session,task,t.role,t.topic,t.track;
 CREATE VIEW IF NOT EXISTS usage_proxy AS
 SELECT *, {_KST} AS kst_start, status NOT BETWEEN 200 AND 299 AS failed,
        max(0, sends - 1) AS retries, {_COST}
@@ -189,8 +219,6 @@ _KOREAN_HINTS = {
     "modeling": r"모델링|모형화|(?:모델|모형|예측기)(?:을|를|의)?(?:개선|학습|훈련|구축|설계|개발|적합|미세조정)",
     "benchmark": r"벤치마(?:크|킹)|성능비교평가|평가셋구축",
 }
-_OUTCOMES = {"report", "negative", "blocked", "candidate", "refused", "failed",
-             "invalid", "interrupted", "timeout", "done", "completed"}
 
 
 def _label(value):
@@ -405,7 +433,7 @@ def _assignment(jobs, query, child):
             track if track in {"discovery", "model", "method", "interpretation", "resource"} else None)
 
 
-def _describe(session, root, row, jobs, query, old):
+def _describe(session, root, row, old, *, offline):
     tid, _, model, effort, message, agent_role, created = row
     if old and old.root_thread != root:
         raise ValueError("thread already assigned to another root")
@@ -421,12 +449,7 @@ def _describe(session, root, row, jobs, query, old):
         matches = set(_TOPIC.findall(prompt))
         if len(matches) == 1:
             topic = _label(matches.pop()) or "unknown"
-    elif kind == "child" and jobs is not None:
-        binding = _assignment(jobs, query, tid)
-        if binding:
-            task, attempt, outcome, job_role, track = binding
-            role, topic = job_role or role, task
-    if old and jobs is None and old.task:
+    if old and offline and old.task:
         task, attempt, outcome, role, track = old.task, old.attempt, old.outcome, old.role, old.track
         topic = old.topic
     if old and prompt_hash is None:
@@ -695,6 +718,56 @@ def _tail(db, session, source, thread, path, stats, *, scopes=None, earliest=Non
                     *context, snapshot_ms))
 
 
+def _has_resumes(db):
+    return db.execute("""SELECT 1 FROM sqlite_master
+        WHERE type='table' AND name='usage_dist_resumes'""").fetchone() is not None
+
+
+def _install_task_cost(db, dist):
+    select = _task_cost_select(dist)
+    if dist:
+        if not _has_resumes(db):
+            db.execute("""CREATE TABLE usage_dist_resumes(
+                thread TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID""")
+            db.execute("INSERT OR IGNORE INTO usage_dist_resumes " + _BOUND_RESUMES)
+        installed = db.execute("""SELECT sql FROM sqlite_master
+            WHERE type='view' AND name='usage_task_cost'""").fetchone()
+        # Never migrate a persistent view, even when a caller uses a shared
+        # scratch database for both sessions. Production ledgers are separate.
+        if installed and select not in installed[0]:
+            if db.execute("SELECT 1 FROM usage_threads WHERE session='ag_toy' LIMIT 1").fetchone():
+                return
+            db.execute("DROP VIEW usage_task_cost")
+    db.execute("CREATE VIEW IF NOT EXISTS usage_task_cost AS\n" + select)
+
+
+def _sync_resumes(db, jobs, current):
+    # A pause may have no agent or rollout. Match the immediate predecessor
+    # in the queue, before filtering by metered thread or reporting window.
+    # Store only resume flags for this root's threads. Keep them on offline sync.
+    if jobs is None or not {"task", "number", "outcome"} <= _columns(jobs, "attempts"):
+        return
+    waits = set(jobs.execute("SELECT task,number FROM attempts WHERE outcome='user_data_request'"))
+    resumed = {t.thread for t in current.values() if t.task and t.attempt and
+               (t.task, t.attempt - 1) in waits}
+    prior = {tid for tid, in db.execute("SELECT thread FROM usage_dist_resumes") if tid in current}
+    db.executemany("DELETE FROM usage_dist_resumes WHERE thread=?", ((tid,) for tid in prior - resumed))
+    db.executemany("INSERT INTO usage_dist_resumes VALUES(?)", ((tid,) for tid in resumed - prior))
+
+
+def dist_interval(db, period):
+    """Metered threads in this interval, with all their in-window steps."""
+    # A read-only report may run before the first migration.
+    prefix = "" if _has_resumes(db) else f"WITH usage_dist_resumes AS ({_BOUND_RESUMES})"
+    cursor = db.execute(f"""{prefix}
+        SELECT count(DISTINCT CASE WHEN {_DIST_RETRY} THEN thread END) AS retries,
+        count(DISTINCT CASE WHEN outcome IN ({FAILED_OUTCOMES_SQL}) THEN thread END) AS failed_attempts,
+        coalesce(sum(CASE WHEN outcome IN ({FAILED_OUTCOMES_SQL}) THEN cost_tokens END), 0) AS failed_cost_tokens,
+        {_outcome_totals((("blocked", "blocked"), *_DIST_BREAKDOWN))}
+        FROM usage_events t WHERE session=? AND ts_ms>=? AND ts_ms<?""", period)
+    return dict(zip((field[0] for field in cursor.description), cursor.fetchone(), strict=True))
+
+
 def sync(db, *, session, thread, state_path, usage_path, jobs_path=None):
     """Update one approved thread tree. Return only integer diagnostic counts.
 
@@ -709,21 +782,17 @@ def sync(db, *, session, thread, state_path, usage_path, jobs_path=None):
                  oversized=0, pending=0)
     db.execute("SAVEPOINT usage_sync")
     try:
-        # CREATE VIEW IF NOT EXISTS cannot repair the pre-blocked definition.
-        # Only replace that view, inside the same savepoint as the sync.
-        installed = db.execute("""SELECT sql FROM sqlite_master
-                                  WHERE type='view' AND name='usage_task_cost'""").fetchone()
-        if installed and "blocked_cost_tokens" not in installed[0]:
-            db.execute("DROP VIEW usage_task_cost")
         # executescript would commit the caller's other work.
         for statement in _SCHEMA.split(";"):
             if statement.strip():
                 db.execute(statement)
+        _install_task_cost(db, session == "ag_toy_dist_run")
         with ExitStack() as stack:
             state = stack.enter_context(_read_only(state_path))
             jobs = query = None
             if session == "ag_toy_dist_run" and jobs_path is not None:
                 jobs = stack.enter_context(_read_only(jobs_path))
+                jobs.execute("BEGIN")
                 query = _job_query(jobs)
             previous = {row[2]: _Thread(*row) for row in db.execute(
                 "SELECT * FROM usage_threads WHERE session=?", (session,))}
@@ -734,18 +803,27 @@ def sync(db, *, session, thread, state_path, usage_path, jobs_path=None):
                 tid, path = row[:2]
                 if not _label(tid) or not _ID.fullmatch(tid):
                     continue
-                current[tid] = _describe(session, thread, row, jobs, query, previous.get(tid))
+                current[tid] = _describe(session, thread, row, previous.get(tid), offline=jobs is None)
                 if tid not in previous:
                     created = current[tid].created_ms or 0
                     earliest = created if earliest is None else min(earliest, created)
                 paths[tid] = path
             if jobs is not None:
                 sources = group_sources(jobs)
-                # Group after binding so retained attempts use the same topic
-                # as their retries, even if state no longer lists the thread.
+                # A receipt may close after state stops listing the thread.
+                # Refresh retained bindings before grouping, without rereading usage.
                 for tid, meta in current.items():
+                    if meta.kind != "child":
+                        continue
+                    binding = _assignment(jobs, query, tid)
+                    if binding:
+                        task, attempt, outcome, job_role, track = binding
+                        meta = meta._replace(task=task, attempt=attempt, outcome=outcome,
+                                             role=job_role or meta.role, track=track)
                     if meta.task:
                         current[tid] = meta._replace(topic=sources.get(meta.task, meta.task))
+            if session == "ag_toy_dist_run":
+                _sync_resumes(db, jobs, current)
         if thread not in paths:
             raise ValueError("parent thread missing from state database")
         if session == "ag_toy":

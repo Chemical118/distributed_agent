@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 from .policy import checked_root, encode, inside, profile
-from .queue import BLOCKED, RETRYABLE, Queue, initialize
+from .queue import RETRYABLE, Queue, initialize
 from .start import seed
 
 
@@ -29,7 +29,7 @@ def configure(parser):
     upgrade = commands.add_parser("upgrade-policy", help="upgrade the pinned role policy")
     upgrade.add_argument("--from-revision", required=True)
     upgrade.add_argument(
-        "--live", action="store_true", help="migrate verified v2 through v6 to v7 with active work"
+        "--live", action="store_true", help="migrate verified v2 through v7 role profiles with active work"
     )
     commands.add_parser("model-orders", help="show recorded user orders and current model routes")
     cmd = commands.add_parser("model-order", help="record one authorized JSON route change for new work")
@@ -43,6 +43,16 @@ def configure(parser):
     hold = commands.add_parser("hold", help="exclude queued jobs from dispatch and record the reason")
     hold.add_argument("ids", metavar="ID", nargs="+")
     hold.add_argument("--reason", required=True, help="reason recorded for each new hold")
+    release = commands.add_parser("review-holds", help="move approved held IDs to review without dispatch")
+    release.add_argument("ids", metavar="ID", nargs="+")
+    release.add_argument("--reason", required=True)
+    review = commands.add_parser("record-review", help="record the evidence for a pending review")
+    review.add_argument("id")
+    review.add_argument("decision", choices=("covered", "gap", "deferred", "restricted"))
+    review.add_argument("--note", required=True)
+    sent = commands.add_parser("repair-sent", help="acknowledge a native send_input submission")
+    sent.add_argument("ticket")
+    sent.add_argument("submission")
     claim = commands.add_parser(
         "claim", help="reserve individual jobs or retries, leaving new groups for claim-group"
     )
@@ -55,16 +65,33 @@ def configure(parser):
     bind = commands.add_parser("bind", help="link an attempt to its native agent ID")
     bind.add_argument("ticket")
     bind.add_argument("agent")
+    commands.add_parser(
+        "settle", help="check a bound worker's terminal event and outputs before closing the agent"
+    ).add_argument("ticket")
+    commands.add_parser(
+        "repair-undeliverable", help="record a confirmed send failure for the pending correction"
+    ).add_argument("ticket")
     commands.add_parser("complete", help="check and ingest a worker result").add_argument("ticket")
     fail = commands.add_parser(
         "fail", help="close a stopped attempt and route fallback when appropriate"
     )
     fail.add_argument("ticket")
     fail.add_argument(
-        "cause", choices=sorted(RETRYABLE | BLOCKED),
-        help="use blocked, safety or access for restrictions, which are never retried",
+        "cause", choices=sorted(RETRYABLE),
+        help="only refusal advances the route. Use settle for service failures and missing files.",
     )
     fail.add_argument("detail")
+    request = commands.add_parser(
+        "await-data-access",
+        help="pause a ticket while awaiting the user's answer about access to a specific dataset",
+    )
+    request.add_argument("ticket")
+    request.add_argument("--dataset-id", required=True, help="public dataset ID or local label")
+    request.add_argument("--request-id", required=True, help="local ID for the pending question to the user")
+    resolve = commands.add_parser("resolve-data-access", help="record verified access or the user's denial")
+    resolve.add_argument("request_id")
+    resolve.add_argument("--dataset-id", required=True)
+    resolve.add_argument("decision", choices=("granted", "denied"))
     commands.add_parser("report", help="write the next due progress report").add_argument(
         "--now", action="store_true"
     )
@@ -120,16 +147,32 @@ def _dispatch(args):
         return queue.add(json.loads(inside(root, args.file).read_text()), select_reviews=True)
     if op == "hold":
         return queue.hold(args.ids, args.reason)
+    if op == "review-holds":
+        return queue.review_holds(args.ids, args.reason)
+    if op == "record-review":
+        return queue.record_review(args.id, args.decision, args.note)
+    if op == "repair-sent":
+        return queue.repair_sent(args.ticket, args.submission)
     if op == "claim":
         return queue.claim(args.count, args.id)
     if op == "claim-group":
         return queue.claim_group(args.id)
     if op == "bind":
         return queue.bind(args.ticket, args.agent)
+    if op == "settle":
+        return queue.settle(args.ticket)
+    if op == "repair-undeliverable":
+        return queue.repair_undeliverable(args.ticket)
     if op == "complete":
         return queue.complete(args.ticket)
     if op == "fail":
         return queue.fail(args.ticket, args.cause, args.detail)
+    if op == "await-data-access":
+        return queue.await_data_access(
+            args.ticket, dataset_id=args.dataset_id, request_id=args.request_id
+        )
+    if op == "resolve-data-access":
+        return queue.resolve_data_access(args.request_id, args.dataset_id, args.decision)
     if op == "status":
         return queue.status()
     if op == "report":

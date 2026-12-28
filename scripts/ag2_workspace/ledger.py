@@ -143,11 +143,13 @@ def report(db, session, end, snapshots, usage):
         sum(CASE WHEN failed THEN cost_tokens ELSE 0 END), sum(cost_tokens)
         FROM usage_proxy WHERE session=? AND ts_ms>=? AND ts_ms<?""", period)[0]
     # A failed call may have no token usage record. Only sum measured events.
-    attempts = counts("""SELECT count(DISTINCT CASE WHEN attempt>1 THEN thread END),
-        count(DISTINCT CASE WHEN outcome IN ('failed','refused','invalid','interrupted','timeout','blocked') THEN thread END),
-        sum(CASE WHEN outcome IN ('failed','refused','invalid','interrupted','timeout','blocked')
-                 THEN cost_tokens ELSE 0 END)
-        FROM usage_events WHERE session=? AND ts_ms>=? AND ts_ms<?""", period)[0]
+    if session == D:
+        attempts = usage_ledger.dist_interval(db, period)
+    else:
+        attempts = counts(f"""SELECT count(DISTINCT CASE WHEN attempt>1 THEN thread END),
+            count(DISTINCT CASE WHEN outcome IN ({usage_ledger.V7_FAILED_OUTCOMES_SQL}) THEN thread END),
+            sum(CASE WHEN outcome IN ({usage_ledger.V7_FAILED_OUTCOMES_SQL}) THEN cost_tokens ELSE 0 END)
+            FROM usage_events WHERE session=? AND ts_ms>=? AND ts_ms<?""", period)[0]
     total = sum(t[-1] for t in data)
     untyped = sum(t[-1] for t in data if t[1] == "unknown")
     verified = sum(t[-1] for t in data if t[1] == "verification")
@@ -170,6 +172,23 @@ def report(db, session, end, snapshots, usage):
         return f"{x:,}" if x is not None else "미상"
     def table(rows):
         return ["| "+" | ".join(metric(v) if isinstance(v, int) else str(v) for v in row)+" |" for row in rows]
+    if session == D:
+        def breakdown(name):
+            return f"{attempts[name + '_attempts']:,}개({metric(attempts[name + '_cost_tokens'])}토큰)"
+        attempt_lines = [
+            f"역할 미상 {untyped:,}토큰. 사용량이 남은 대기열 재시도 {attempts['retries']}개, "
+            f"실패한 시도 {attempts['failed_attempts']}개, 실패한 시도에 기록된 비교 토큰 "
+            f"{metric(attempts['failed_cost_tokens'])}. 메인 사용량은 첫 표에 포함된다.",
+            f"자료 요청 대기 {breakdown('data_request')}. 대기 중 사용량도 전체에 포함한다. "
+            "대기는 실패에서, 대기 직후 재개는 재시도에서 제외한다.",
+            f"실패 중 과거 차단 {breakdown('blocked')}, 접근 제한 {breakdown('access')}, "
+            f"안전 제한 {breakdown('safety')}, 미분류 오류 {breakdown('unclassified')}.",
+        ]
+    else:
+        attempt_lines = [
+            f"역할 미상 {untyped:,}토큰. 사용량이 남은 대기열 재시도 {attempts[0]}개, 실패·차단된 시도 {attempts[1]}개, "
+            f"실패·차단된 시도에 기록된 비교 토큰 {metric(attempts[2])}. 메인 사용량은 첫 표에 포함된다.",
+        ]
     new_sources = counts("""SELECT count(*) FROM ledger_changes
         WHERE change='dataset' AND at>=? AND at<?""", (since,end))[0][0]
     new_topics = counts("""SELECT count(*) FROM (
@@ -216,8 +235,7 @@ def report(db, session, end, snapshots, usage):
         "|---|---|---|---|---:|---:|---:|---:|---:|---:|", *table(data), "",
         f"프록시에는 총 {metric(proxy[0])}건, 오류 {metric(proxy[1])}건, 추가 전송 {metric(proxy[2])}회, "
         f"미계측 {metric(proxy[3])}건이 있다. 실패 응답에 기록된 비교 토큰은 {metric(proxy[4])}, 전체는 {metric(proxy[5])}이다.",
-        f"역할 미상 {untyped:,}토큰. 사용량이 남은 대기열 재시도 {attempts[0]}개, 실패·차단된 시도 {attempts[1]}개, "
-        f"실패·차단된 시도에 기록된 비교 토큰 {metric(attempts[2])}. 메인 사용량은 첫 표에 포함된다.",
+        *attempt_lines,
         "대기열 연결이 없는 세션에서 재시도·실패 횟수는 미상이다. 검산 분류는 배정 또는 명시적 문구를 기준으로 한다.",
         "프록시와 세션은 같은 사용량을 서로 다른 시점에 기록한다. 두 합계를 더하지 않는다. 비용은 모델별 단가에 따라 달라진다.",
         "", "## 최초 배정에 명시된 자료 유형과 기여 유형", "",

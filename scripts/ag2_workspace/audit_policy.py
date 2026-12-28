@@ -1,7 +1,6 @@
 """Verify current and archived inputs independently. The default audit is read-only."""
 import argparse
 from contextlib import closing
-from importlib.resources import files
 from pathlib import Path
 import hashlib
 import os
@@ -19,16 +18,20 @@ PIN = "input_versions_v5_sha256"
 EXTERNAL = "../../AGENTS.md"
 
 
-POLICY = "checkpoints/policy-v7.sha256"
-POLICY_PIN = "policy_v7_sha256"
+POLICY = "checkpoints/policy-v8.sha256"
+POLICY_PIN = "policy_v8_sha256"
+PRIOR_POLICIES = {
+    1: "inputs.sha256", 2: "policy72.sha256", 3: "policy-v3.sha256", 4: "policy-v4.sha256",
+    5: "policy-v5.sha256", 6: "policy-v6.sha256", 7: "policy-v7.sha256",
+}
 
 
 def check_live(root, meta):
     cfg = inside(root, "config/profile.json")
     if digest(cfg) != meta["profile"] or json.loads(cfg.read_bytes()) != profile():
         raise ValueError("profile checksum mismatch")
-    if inside(root, "AGENTS.md").read_bytes() != files("ag2_research").joinpath("session.md").read_bytes():
-        raise ValueError("session instructions changed")
+    if not inside(root, "AGENTS.md").is_file():
+        raise ValueError("missing session instructions")
 
 
 def init_policy(root):
@@ -39,15 +42,16 @@ def init_policy(root):
     with queue._transaction(write=True) as db:
         meta = dict(db.execute("SELECT key,value FROM meta"))
         check_live(root, meta)
-        script = "checkpoints/audit-policy-v7.py"
+        script = "checkpoints/audit-policy-v8.py"
         if inside(root, script).read_bytes() != Path(__file__).read_bytes():
             raise ValueError("installed audit script differs")
-        names = ["AGENTS.md", "config/profile.json", script]
+        # The editable coordinator guide is tracked in the decision history.
+        names = ["config/profile.json", script]
         previous = snapshots(root, meta)
         if previous:
             predecessor = "checkpoints/" + list(previous)[-1]
-            if predecessor.endswith(("policy-v5.sha256", "policy-v6.sha256")):
-                key = "policy_v6_sha256" if predecessor.endswith("policy-v6.sha256") else "policy_v5_sha256"
+            if match := re.fullmatch(r"checkpoints/policy-v([567])\.sha256", predecessor):
+                key = f"policy_v{match[1]}_sha256"
                 if meta.get(key) != digest(inside(root, predecessor)):
                     raise ValueError("prior policy manifest changed")
             names.append(predecessor)
@@ -77,11 +81,9 @@ def init_policy(root):
 
 
 def snapshots(root, meta):
-    names = {1: "inputs.sha256", 2: "policy72.sha256", 3: "policy-v3.sha256", 4: "policy-v4.sha256",
-             5: "policy-v5.sha256", 6: "policy-v6.sha256"}
-    revisions = [(i, meta[f"v{i}_revision"]) for i in names if f"v{i}_revision" in meta]
-    following = [rev for _, rev in revisions[1:]] + [meta["revision"]]
-    return {names[i]: root / "checkpoints" / f"policy-{old[:12]}-{new[:12]}"
+    revisions = [(i, meta[f"v{i}_revision"]) for i in PRIOR_POLICIES if f"v{i}_revision" in meta]
+    following = [rev for _, rev in revisions[1:]] + [meta.get("guide_revision", meta["revision"])]
+    return {PRIOR_POLICIES[i]: root / "checkpoints" / f"policy-{old[:12]}-{new[:12]}"
             for (i, old), new in zip(revisions, following)}
 
 
@@ -126,8 +128,21 @@ def matches(path, expected):
         return False
 
 
-def inspect_inputs(root, rules, archived, records):
+def guide_editions(archives, expected, current):
+    # Only search checkpoints recorded by a committed upgrade. A directory
+    # left by a rollback (or an unrelated file with the right bytes) cannot qualify.
+    if re.fullmatch("[0-9a-f]{64}", expected):
+        for archive in archives:
+            for name in ("AGENTS.md", "installed-guide.md", f"installed-guide-{expected}.md"):
+                path = archive / name
+                if matches(path, expected) and path.stat().st_nlink == 1:
+                    return path
+    return current
+
+
+def inspect_inputs(root, rules, archived, records, *, guide_archives=()):
     bad, verified = [], []
+    guides = (*archived.values(), *guide_archives)
     remaining = set(rules)
     former = archived.get("policy-v5.sha256")
     external_refs = {}
@@ -168,12 +183,16 @@ def inspect_inputs(root, rules, archived, records):
             check(key, rel, expected, root / rel)
     for sub in ("checkpoints", "hypotheses"):
         for manifest in sorted((root / sub).glob("*.sha256")):
-            for line in manifest.read_text().splitlines():
+            ref = str(manifest.relative_to(root))
+            policy = sub == "checkpoints" and (manifest.name in PRIOR_POLICIES.values() or ref == POLICY)
+            for line in inside(root, ref).read_text().splitlines():
                 expected, rel = line.split("  ", 1)
                 path = root.parents[1] / "AGENTS.md" if rel == EXTERNAL else root / rel
-                if sub == "checkpoints" and manifest.name in archived and rel in ("AGENTS.md", "config/profile.json"):
+                if policy and manifest.name in archived and rel in ("AGENTS.md", "config/profile.json"):
                     path = archived[manifest.name] / path.name
-                ref = str(manifest.relative_to(root))
+                elif not policy and rel == "AGENTS.md":
+                    target = rules.get((ref, rel), {}).get("current", expected)
+                    path = guide_editions(guides, target, path)
                 if rel == EXTERNAL and ref in external_refs:
                     if external_refs.pop(ref) != expected:
                         bad.append([ref, rel, "altered historical reference"])
@@ -193,13 +212,17 @@ def audit(root, *, pin=None):
         meta = dict(db.execute("SELECT key,value FROM meta"))
         check_live(root, meta)
         if not matches(inside(root, POLICY), meta.get(POLICY_PIN)):
-            raise ValueError("missing or changed policy-v7.sha256")
+            raise ValueError(f"missing or changed {POLICY}")
         registered = meta.get(PIN)
         if pin is not None and registered not in (None, pin):
             raise ValueError("existing history cannot be replaced")
         rules = versions(root, registered if pin is None else pin)
         rows = db.execute("SELECT id,state,attempts,spec,report_hash,result FROM tasks ORDER BY rowid").fetchall()
-    result = inspect_inputs(root, rules, snapshots(root, meta), rows)
+    guide_archives = [
+        root / "checkpoints" / f"policy-{key.removeprefix('guide_archive_')[:12]}-{new[:12]}"
+        for key, new in meta.items() if key.startswith("guide_archive_")
+    ]
+    result = inspect_inputs(root, rules, snapshots(root, meta), rows, guide_archives=guide_archives)
     if pin is not None and not result[1]:
         # Hold the writer lock only to commit the exact reviewed digest, never during the file scan.
         with queue._transaction(write=True) as db:
@@ -214,7 +237,7 @@ def audit(root, *, pin=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--init-policy", action="store_true", help="seal a reviewed v7 installation")
+    mode.add_argument("--init-policy", action="store_true", help="seal the profile and verified inputs")
     mode.add_argument("--pin-reviewed", metavar="SHA256", help="one-time registration of reviewed historical inputs")
     args = parser.parse_args()
     if args.init_policy:

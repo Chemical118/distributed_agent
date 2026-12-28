@@ -7,6 +7,7 @@ from pathlib import Path
 
 from ag2_research.policy import PROJECT, digest
 from ag2_research.queue import Queue, initialize
+from ag2_research.upgrade import upgrade
 
 src = Path(__file__).resolve().parents[1] / "scripts/ag2_workspace/audit_policy.py"
 spec = importlib.util.spec_from_file_location("audit_policy", src)
@@ -21,7 +22,7 @@ class AuditTests(unittest.TestCase):
         self.root = Path(tmp.name).resolve() / "research" / PROJECT
         initialize(self.root, "a" * 40)
         self.q = Queue(self.root)
-        (self.root / "checkpoints/audit-policy-v7.py").write_bytes(src.read_bytes())
+        (self.root / "checkpoints/audit-policy-v8.py").write_bytes(src.read_bytes())
         audit.init_policy(self.root)
         self.rel = "findings/input.md"
         self.live = self.root / self.rel
@@ -68,9 +69,11 @@ class AuditTests(unittest.TestCase):
         (self.root / "experiments/first/1/report.md").write_text("changed")
         self.assertEqual(audit.audit(self.root)[1], [["first", "output"]])
 
-    def test_live_profile_instructions_and_seal(self):
+    def test_editable_guide_does_not_change_profile_or_evidence_seal(self):
+        (self.root / "AGENTS.md").write_text("Approved instructions")
         audit.init_policy(self.root)
-        for name in ["config/profile.json", "AGENTS.md", audit.POLICY]:
+        self.assertEqual(audit.audit(self.root)[0], 2)
+        for name in ["config/profile.json", audit.POLICY]:
             path = self.root / name
             initial = path.read_bytes()
             path.write_bytes(initial + b" ")
@@ -124,3 +127,98 @@ class AuditTests(unittest.TestCase):
         names = audit.snapshots(self.root, meta)
         self.assertEqual(names["inputs.sha256"].name, "policy-" + "a"*12 + "-" + "b"*12)
         self.assertEqual(names["policy-v4.sha256"].name, "policy-" + "b"*12 + "-" + "c"*12)
+
+    def test_historical_guide_checks_are_limited_to_recorded_editions(self):
+        root = self.root.parents[1] / "history" / "research" / PROJECT
+        earlier, old, new = ("c" * 40, "d" * 40, "e" * 40)
+        initialize(root, old)
+        guide = root / "AGENTS.md"
+        previous = root / "checkpoints" / f"policy-{earlier[:12]}-{old[:12]}"
+        previous.mkdir()
+        prior = previous / "AGENTS.md"
+        prior.write_text("earlier release")
+        guide.write_text("v7 release")
+        released = guide.read_bytes()
+        seal = root / "checkpoints/policy-v7.sha256"
+        seal.write_text(f"{digest(guide)}  AGENTS.md\n")
+        with Queue(root)._transaction(write=True) as db:
+            db.executemany("INSERT INTO meta VALUES(?,?)", (
+                ("v6_revision", earlier), ("policy_v7_sha256", digest(seal)),
+            ))
+        artifact = root / "findings/fixture.md"
+        artifact.write_text("fixture")
+        ref = "hypotheses/freeze.sha256"
+        (root / ref).write_text(f"{digest(prior)}  AGENTS.md\n{digest(artifact)}  findings/fixture.md\n")
+        guide.write_text("local v7")
+        local = "checkpoints/other.sha256"
+        (root / local).write_text(f"{digest(guide)}  AGENTS.md\n")
+        backup = Path(upgrade(root, old, new, released, live=True)["backup"])
+        (root / "checkpoints/audit-policy-v8.py").write_bytes(src.read_bytes())
+        audit.init_policy(root)
+        guide.write_text("edited v8")
+        self.assertEqual(audit.audit(root), (0, [], []))
+
+        artifact.write_text("changed")
+        self.assertEqual(audit.audit(root)[1], [[ref, "findings/fixture.md"]])
+        artifact.write_text("fixture")
+        installed = backup / "installed-guide.md"
+        fake = root / "checkpoints/policy-111111111111-222222222222"
+        fake.mkdir()
+        installed.rename(fake / "AGENTS.md")
+        self.assertEqual(audit.audit(root)[1], [[local, "AGENTS.md"]])
+        installed.symlink_to(fake / "AGENTS.md")
+        self.assertEqual(audit.audit(root)[1], [[local, "AGENTS.md"]])
+        installed.unlink()
+        (fake / "AGENTS.md").rename(installed)
+        prior.write_text("corrupted")
+        self.assertEqual(audit.audit(root)[1], [[ref, "AGENTS.md"]])
+
+    def test_fresh_guide_upgrade_preserves_ordinary_manifest_without_a_predecessor(self):
+        root = self.root.parents[1] / "fresh" / "research" / PROJECT
+        old, new = "d" * 40, "e" * 40
+        initialize(root, old)
+        guide = root / "AGENTS.md"
+        released = guide.read_bytes()
+        (root / "checkpoints/audit-policy-v8.py").write_bytes(src.read_bytes())
+        pin = audit.init_policy(root)
+        guide.write_text("local instructions")
+        ref = "hypotheses/inputs.sha256"
+        (root / ref).write_text(f"{digest(guide)}  AGENTS.md\n")
+        upgrade(root, old, new, released)
+        guide.write_text("new local instructions")
+        self.assertEqual(audit.init_policy(root), pin)
+        self.assertEqual(audit.audit(root), (0, [], []))
+        (root / ref).write_text(f"{'0' * 64}  AGENTS.md\n")
+        self.assertEqual(audit.audit(root)[1], [[ref, "AGENTS.md"]])
+
+    def test_approved_v7_guide_upgrade_keeps_earlier_seal_and_active_receipts(self):
+        root = self.root.parents[1] / "other" / "research" / PROJECT
+        old, new = "a" * 40, "b" * 40
+        initialize(root, old)
+        guide = root / "AGENTS.md"
+        guide.write_text("old guide")
+        released = guide.read_bytes()
+        queue = Queue(root)
+        queue.add([dict(id="live", role="analysis", question="fixture", heads=["CAGE"])])
+        queue.claim()
+        original = queue.status()
+        seal = root / "checkpoints/policy-v7.sha256"
+        seal.write_text(f"{digest(guide)}  AGENTS.md\n{digest(root / 'config/profile.json')}  config/profile.json\n")
+        with queue._transaction(write=True) as db:
+            db.execute("INSERT INTO meta VALUES('policy_v7_sha256',?)", (digest(seal),))
+        guide.write_text("approved local update")
+        result = upgrade(root, old, new, released, live=True)
+        self.assertEqual((Path(result["backup"]) / "installed-guide.md").read_text(), "approved local update")
+        self.assertEqual(queue.status(), {**original, "revision": new})
+        self.assertIn("settle TICKET", guide.read_text())
+        current = guide.read_bytes()
+        (root / "checkpoints/audit-policy-v8.py").write_bytes(src.read_bytes())
+        audit.init_policy(root)
+        guide.write_text("another approved local edit")
+        self.assertFalse(upgrade(root, old, new, released, live=True)["changed"])
+        self.assertEqual(guide.read_text(), "another approved local edit")
+        self.assertEqual(audit.audit(root)[1], [])
+        upgrade(root, new, "c" * 40, current, live=True)
+        self.assertEqual(audit.audit(root)[1], [])
+        (Path(result["backup"]) / "AGENTS.md").write_text("altered archive")
+        self.assertIn(["checkpoints/policy-v7.sha256", "AGENTS.md"], audit.audit(root)[1])

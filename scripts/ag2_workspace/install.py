@@ -34,6 +34,26 @@ def write(path, content):
     os.replace(dst.name, path)
 
 
+def install_dist(check=False):
+    """Install only the versioned dist audit and its reporter supervisor."""
+    os.umask(0o077)
+    folder = WORK / "research/ag2_output_discover_dist/checkpoints"
+    if folder.resolve() != folder or not folder.is_dir():
+        raise ValueError("expected existing distributed checkpoints")
+    files = [(folder / name, (HERE / src).read_bytes()) for name, src in (
+        ("audit-policy-v8.py", "audit_policy.py"), ("attach_reporter.py", "attach_reporter.py"))]
+    for path, content in files:
+        if path.is_symlink() or (path.exists() and (not path.is_file() or path.read_bytes() != content)):
+            raise ValueError(f"review local changes in {path.name}")
+        if check and not path.exists():
+            raise ValueError(f"missing {path.name}")
+    if not check:
+        for path, content in files:
+            if not path.exists():
+                write(path, content)
+    print("Verified distributed audit and report attachment helper.")
+
+
 def install(check=False):
     os.umask(0o077)
     review = WORK / ".codex/review"
@@ -80,7 +100,7 @@ def install(check=False):
     files += [(src, WORK / "tools" / src.name) for src in sorted((HERE / "tools").iterdir())
               if src.suffix in {".py", ".md"}]
     files += [(HERE / "attach_reporter.py", dist / "attach_reporter.py")]
-    files += [(HERE / "audit_policy.py", dist / "audit-policy-v7.py")]
+    files += [(HERE / "audit_policy.py", dist / "audit-policy-v8.py")]
     files += [(src, units / src.name) for src in sorted((HERE / "systemd").glob("ag2-ledger@.*"))]
     for src, dst in files:
         if dst.is_symlink():
@@ -134,4 +154,6 @@ def install(check=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
-    install(parser.parse_args().check)
+    parser.add_argument("--dist-only", action="store_true", help="update an existing distributed installation only")
+    args = parser.parse_args()
+    (install_dist if args.dist_only else install)(args.check)

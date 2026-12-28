@@ -91,7 +91,7 @@ python -B -m ag2_research status > called.json
             self.assertEqual(info["counts"], {"queued": 12})
             self.assertEqual(
                 (new / "AGENTS.md").read_bytes(),
-                (repo / "src/ag2_research/session.md").read_bytes(),
+                (repo / "src/ag2_research/coordinator.md").read_bytes(),
             )
             uid = "00000000-0000-7000-8000-000000000000"
             self.assertNotEqual(launch("resume", sha, "bad").returncode, 0)

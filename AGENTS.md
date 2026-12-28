@@ -3,13 +3,10 @@
 These instructions apply to the distributed coordinator. The persistent study
 and the midnight review panel keep their own model policies.
 
-## Single-agent fallback
-
-When a worker declines a task, including a provider-reported Bio refusal,
-check whether the work is permitted. For an eligible task, always use the
-next fallback in the role's approved model order. Preserve the original
-assignment and record the refusal, the replacement, and its outcome. If the
-route is exhausted, report the gap and continue independent work.
+Use the [coordinator guide](src/ag2_research/coordinator.md) for model
+orders, data access and worker settlement. Review the terminal event and
+artifacts with `settle TICKET` before closing an agent. The coordinator
+executes the returned actions through native tools.
 
 ## Parallel results
 

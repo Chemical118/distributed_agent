@@ -9,6 +9,7 @@
 | 배정과 대체 | [사용자 지시와 새 명령 입력](MODEL_ORDERS.md) |
 | 독립성과 평가 | [공동 연구 기준](../ag2_exchange/DIRECTION.md), [두 메인의 교환 형식](../ag2_exchange/README.md), [자정 심사](../ag2_exchange/OPERATIONS.md) |
 | 논문 열람 | [공통 캐시·표 도구](tools/README.md) |
+| 대규모 공개 자료 | [다운로드·보호·정리](DOWNLOADS.md), [발견 경로를 기록하는 초기 노트](SOURCE_TIPS.md) |
 
 ## 기존 분산 세션 갱신
 

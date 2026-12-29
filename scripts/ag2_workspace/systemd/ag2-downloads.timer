@@ -1,0 +1,10 @@
+[Unit]
+Description=Check AG2 download retention every day at 03:35 Seoul time
+
+[Timer]
+OnCalendar=*-*-* 03:35:00 Asia/Seoul
+Persistent=true
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

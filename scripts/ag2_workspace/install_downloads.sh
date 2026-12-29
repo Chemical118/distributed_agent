@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the local download catalogs and daily retention timer. No initial purge.
+# Install the catalogs and timer. Never overwrite a project's protection list.
 set -euo pipefail
 umask 077
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
@@ -18,11 +18,13 @@ fi
 "$python_bin" -I -B "$here/downloads.py" init
 units="$HOME/.config/systemd/user"
 tmp=$(mktemp -d)
-trap 'rm -f -- "$tmp/ag2-downloads.service" "$tmp/ag2-downloads.timer"; rmdir -- "$tmp"' EXIT
-sed "s|@PYTHON@|$python_bin|g" "$here/systemd/ag2-downloads.service" > "$tmp/ag2-downloads.service"
+trap 'rm -f -- "$tmp/ag2-downloads.service" "$tmp/ag2-downloads-preflight@.service" "$tmp/ag2-downloads.timer"; rmdir -- "$tmp"' EXIT
+for service in ag2-downloads.service ag2-downloads-preflight@.service; do
+    sed "s|@PYTHON@|$python_bin|g" "$here/systemd/$service" > "$tmp/$service"
+done
 cp "$here/systemd/ag2-downloads.timer" "$tmp/"
-systemd-analyze --user verify "$tmp"/ag2-downloads.{service,timer}
-for unit in ag2-downloads.service ag2-downloads.timer; do
+systemd-analyze --user verify "$tmp"/ag2-downloads.{service,timer} "$tmp/ag2-downloads-preflight@shared.service"
+for unit in ag2-downloads.service ag2-downloads.timer ag2-downloads-preflight@.service; do
     [[ ! -L "$units/$unit" ]]
     install -C -m 600 "$tmp/$unit" "$units/$unit"
 done

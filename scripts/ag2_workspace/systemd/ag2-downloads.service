@@ -1,5 +1,5 @@
 [Unit]
-Description=Remove reviewed unused downloads from the two AG2 projects
+Description=Verify public origins and expire unused AG2 downloads outside protected paths
 RequiresMountsFor=%h/95_genome_research/shared_data
 
 [Service]

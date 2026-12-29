@@ -1,0 +1,13 @@
+[Unit]
+Description=AG2 pre-download storage check for %i
+RequiresMountsFor=%h/95_genome_research/shared_data
+
+[Service]
+Type=oneshot
+UMask=0077
+WorkingDirectory=%h/95_genome_research
+ExecStart="@PYTHON@" -I -B %h/95_genome_research/distributed_agent/scripts/ag2_workspace/downloads.py sweep --preflight --scope %i --apply
+NoNewPrivileges=yes
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=90min

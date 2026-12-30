@@ -22,8 +22,12 @@ def initial_tasks() -> list[dict]:
     for name, groups, brief in (
         (
             "cross-context",
-            ["single_cell", "transcription"],
-            "Distinguish shared signal from context-specific information using a matched AG2 baseline and independent measurements.",
+            [],
+            (
+                "Which independent research questions emerge from the permitted public observations "
+                "and from the limitations of existing methods? Consider several starting points before "
+                "choosing a contribution or an AG2 comparison."
+            ),
         ),
         (
             "cross-layer",

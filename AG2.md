@@ -43,6 +43,10 @@ For previously started tasks, preserve any manual assignment overrides until set
 
 ## Select the review a decision needs
 
+Use the [dist direction guide](scripts/ag2_workspace/DIST_DIRECTIONS.md) for the JSON formats and worked examples. An open hypothesis request can omit the contribution track and output heads. For a direction review, compare at least two independent questions in `alternatives` without preselecting a track. Use the chosen `line_id` for related assignments and include the review ID in the first follow-up's `after` list. Independent questions can proceed together.
+
+Run `python -B -m ag2_research portfolio` for the last 24 hours or add `--hours 12` to match the reporting interval. The command separates original registrations, review options, linked follow-ups and outcomes from the local activity ledger. General claims interleave ready first attempts on different lines. Explicit IDs, parallel panels, existing dependencies, restrictions and retries retain their scheduling rules.
+
 An exploratory public-data check can start without a panel. Keep untouched validation material closed until the design and independent checks are ready. Choose hypothesis generation when a new hypothesis is needed, direction for prioritization, methods for study design and challenge for a claim worth stress testing. Register distinct decisions separately. The batch CLI checks new assignments for identical review questions with the same inputs, including earlier registrations. Retrying an identical registration is idempotent. Each selected panel keeps its independent model assignments.
 
 One valid report can support the next permitted step. A peer may still be working or may have failed technically. The coordinator keeps their assignment open and records any later dissent. The queue records the hash and source of each report supplied through a dependency. No substitution waives required evidence, explicit holds, access restrictions or safety decisions. A single opinion cannot establish consensus. Use the [history scan](scripts/ag2_workspace/LEDGER.md) to identify partial panels and technical interruptions without replaying old tasks.

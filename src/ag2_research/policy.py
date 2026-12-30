@@ -115,7 +115,7 @@ ROUTES = {role: _V5_ROUTES[model] for role, (_, model, _) in _V5_ROLES.items()} 
 }
 DATA_TYPES = ("observational", "prediction", "synthetic", "literature", "mixed", "unknown")
 CONTEXT_FIELDS = ("research_question", "ag2_connection", "expected_contribution", "decision_impact")
-JOB_METADATA = ("data_sources", "data_type", *CONTEXT_FIELDS)
+JOB_METADATA = ("data_sources", "data_type", "line_id", "alternatives", *CONTEXT_FIELDS)
 HEADS = {
     "transcription": ["RNA_SEQ", "CAGE", "BULK_GENE_EXPRESSION"],
     "single_cell": ["SC_GENE_EXPRESSION", "SC_GENE_EXPRESSION_DENOISED", "SC_ATAC"],
@@ -230,6 +230,40 @@ def packet(spec: dict, folder: Path, attempt: int, inputs: list[Path]) -> dict:
     role = spec["role"]
     metadata = {key: spec[key] for key in JOB_METADATA if key in spec}
     context = f"Declared research context: {encode(metadata)}\n" if metadata else ""
+    if role == "hypothesis" and not spec.get("track") and not spec.get("heads"):
+        context += (
+            "Open proposal. Start from the permitted evidence and identify a question independent "
+            "of the current benchmark. Consider an unexplained observation and a distinct model "
+            "limitation. Separate observation, prior work, competing explanation and evidence gap. "
+            "For each viable proposal give line_id, question, basis with a source locator, and "
+            "decision_impact. Include useful negative results. "
+            "An AG2 comparison can remain unresolved during exploration. Do not invent leads.\n"
+        )
+    if role == "direction" and spec.get("alternatives"):
+        context += (
+            "No track or winner is preselected. Compare all alternatives by line_id on the same "
+            "criteria: novelty versus prior work, empirical support, feasibility, independent "
+            "validation and the decision changed. Merge variants of one decision even if their "
+            "datasets or metrics differ. Weigh a new question against continuing existing work. "
+            "An unresolved AG2 link is acceptable for exploration. Distinguish a model proposal "
+            "from a completed fit. Recommend which independent lines can proceed in parallel, "
+            "which to defer and what evidence could reverse that. You may defer all. "
+            "In result.json add an assessments object keyed by every proposed line_id. Each entry "
+            "must contain recommendation (pursue, defer or merge), reason and revisit_if (both "
+            "nonempty text). Explain any merger and name the related question in the reason.\n"
+        )
+    if "line_id" in spec:
+        context += (
+            "Keep this research question ID across related analyses. Tie each conclusion to a "
+            "specific source, table or local result. Distinguish new observations from known effects, "
+            "null results and execution errors. Report what would change the decision.\n"
+        )
+        if role in ("modeling", "benchmark"):
+            context += (
+                "Separate proposed models, actual fits and evaluation. Identify the strong simple "
+                "baseline, the contribution of the changed component, repeatability and independent "
+                "generalization. Mark missing checks explicitly. Stay within the assigned stage.\n"
+            )
     if role in ("survey", "reading"):
         context += (
             "For cached papers and packets, use python -B ../../tools/read_ranges.py "
@@ -255,7 +289,7 @@ Never train on AlphaGenome API outputs or Atlas scores. Request missing inputs f
 the main agent. Document inaccessible evidence. If data access requires the user's help,
 save progress, tell the main agent which dataset and step are pending, and stop.
 Report a task safety or access restriction to the main agent and stop. Do not work around it.
-Outputs in scope: {", ".join(spec["heads"])}. BULK_GENE_EXPRESSION is a paper head,
+Outputs in scope: {", ".join(spec["heads"]) or "undecided during exploration"}. BULK_GENE_EXPRESSION is a paper head,
 not a direct SDK request. Inputs: {encode([str(p) for p in inputs])}.
 {context}Task: {spec["question"]}
 Write report.md with citations, exact sources, limitations and a follow-up criterion

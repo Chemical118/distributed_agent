@@ -37,6 +37,8 @@ def configure(parser):
     cmd.add_argument("file", help="local JSON file with id, effective_kst and routes")
     commands.add_parser("seed", help="enqueue the initial portfolio once")
     commands.add_parser("status", help="show jobs and outstanding attempt receipts")
+    portfolio = commands.add_parser("portfolio", help="summarize original tasks and research questions")
+    portfolio.add_argument("--hours", type=int, default=24)
     commands.add_parser("assets", help="show input availability, never credential values")
     commands.add_parser("credits", help="show recorded Colab budget, no network access")
     commands.add_parser("import-cache").add_argument("key")
@@ -176,6 +178,8 @@ def _dispatch(args):
 
         return status(root)
     queue = Queue(root)
+    if op == "portfolio":
+        return queue.portfolio(args.hours)
     if op == "model-orders":
         return queue.orders()
     if op == "model-order":

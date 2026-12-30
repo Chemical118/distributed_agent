@@ -12,8 +12,8 @@ from contextlib import contextmanager
 from importlib.resources import files
 from pathlib import Path
 
+from . import access, directions, resume, terminal
 from . import orders as model_orders
-from . import access, resume, terminal
 from .application import plan_application
 from .evidence import validate_candidate
 from .policy import (
@@ -26,8 +26,8 @@ from .policy import (
     REPORT_HOURS,
     ROLES,
     SUBDIRS,
-    TRACKS,
     TRACK_LABELS,
+    TRACKS,
     checked_root,
     digest,
     encode,
@@ -129,11 +129,12 @@ def _normalize(root: Path, spec: dict) -> dict:
             raise ValueError("heads, after, inputs must be string lists")
         if len(set(values)) != len(values):
             raise ValueError("duplicate list entry")
-    if not heads or set(heads) - HEAD_SET:
+    if (not heads and role not in directions.PLANNING) or set(heads) - HEAD_SET:
         raise ValueError("unrecognized or missing output head")
     if "track" in spec and spec["track"] not in TRACKS:
         raise ValueError("unrecognized contribution track")
     metadata = {name: _text(spec[name], name) for name in CONTEXT_FIELDS if name in spec}
+    metadata.update(directions.normalize(spec))
     if "data_type" in spec:
         if spec["data_type"] not in DATA_TYPES:
             raise ValueError("unrecognized data_type")
@@ -220,7 +221,8 @@ class Queue:
         with self._transaction() as db:
             if not db.execute(
                 """SELECT 1 FROM meta WHERE key IN
-                ('v1_revision','v2_revision','v3_revision','v4_revision','v5_revision','v6_revision','v7_revision')"""
+                ('v1_revision','v2_revision','v3_revision','v4_revision','v5_revision','v6_revision',
+                 'v7_revision','guide_revision')"""
             ).fetchone():
                 return set()
             return {row[0] for row in db.execute("SELECT id FROM tasks")}
@@ -242,6 +244,7 @@ class Queue:
                 if select_reviews or job.get("research_question") or job.get("decision_impact"):
                     from .review_selection import check_new
                     check_new(db, job)
+                directions.check_new(db, job, explicit_review=select_reviews)
                 for dep in job["after"]:
                     if not db.execute("SELECT 1 FROM tasks WHERE id=?", (dep,)).fetchone():
                         raise ValueError(f"unknown or forward dependency: {dep}")
@@ -635,8 +638,16 @@ class Queue:
             resumes.update(repeats)
             resumed_history = resume.plans(db)
             unavailable = active | restricted | delayed | (members.keys() - resumes)
+
+            def ready(key, spec):
+                if key in unavailable or issued[key] or (groups and (
+                        spec["role"] in groups or model_orders.is_peer(key))):
+                    return False
+                return self._dependencies(spec, members, states, restricted, available) is not None
+
+            candidates = rows.items() if job_id is not None else directions.interleave(rows, active, ready)
             result, receipts = [], []
-            for key, row in rows.items():
+            for key, row in candidates:
                 if job_id is not None and key != job_id:
                     continue
                 if row["state"] != "queued" or key in unavailable:
@@ -1410,9 +1421,10 @@ class Queue:
     def _complete(self, ticket: str):
         with self._transaction() as db:
             row = self._active(db, ticket)
-            declared = db.execute(
-                "SELECT json_extract(spec,'$.track') FROM tasks WHERE id=?", (row["task"],)
-            ).fetchone()[0]
+            declared, options = db.execute(
+                """SELECT json_extract(spec,'$.track'),json_extract(spec,'$.alternatives')
+                   FROM tasks WHERE id=?""", (row["task"],)
+            ).fetchone()
         if not row["agent"]:
             raise ValueError("record the actual agent ID first")
         job = row["task"]
@@ -1444,6 +1456,11 @@ class Queue:
             raise OutputIssue("source locators are required")
         if ("candidate" in data) != (disposition == "candidate"):
             raise OutputIssue("candidate payload must match disposition")
+        if options:
+            try:
+                directions.check_assessments(json.loads(options), data.get("assessments"))
+            except ValueError as exc:
+                raise OutputIssue(str(exc)) from exc
         state = "negative" if disposition == "negative" else "done"
         grade, label = {}, None
         if disposition == "candidate":
@@ -1493,13 +1510,17 @@ class Queue:
             )
         return {"id": job, "state": state, "evaluation": grade}
 
+    def portfolio(self, hours=24) -> dict:
+        with self._transaction() as db:
+            return directions.summary(self.root, db, self._memberships(db), _now(), hours)
+
     def status(self) -> dict:
         with self._transaction() as db:
             jobs = [
                 dict(r)
                 for r in db.execute("""SELECT id, state, attempts, candidate,score,eligible,
                 json_extract(spec,'$.role') role, json_extract(spec,'$.track') track,
-                json_extract(result,'$.summary') summary FROM tasks ORDER BY rowid""")
+                json_extract(spec,'$.line_id') line_id, json_extract(result,'$.summary') summary FROM tasks ORDER BY rowid""")
             ]
             members = self._memberships(db)
             by_id = {job["id"]: job for job in jobs}
@@ -1604,6 +1625,7 @@ class Queue:
             return {
                 **access_info,
                 **recovery_info,
+                "portfolio": directions.summary(self.root, db, members, _now(), REPORT_HOURS),
                 "revision": _meta(db, "revision"),
                 "counts": dict(Counter(j["state"] for j in jobs)),
                 "pending_data_access": main_waits + [
@@ -1636,6 +1658,7 @@ class Queue:
             "",
             f"작업 상태 `{encode(snapshot['counts'])}`",
             "",
+            *directions.report_lines(snapshot["portfolio"]),
             "## 주된 기여별 누적 현황",
             "",
             "| 기여 유형 | 작업 | 완료 | 음성 | 정식 후보 | 집중 검토 가능 |",
@@ -1709,7 +1732,8 @@ class Queue:
             rows = db.execute(
                 """SELECT id, candidate, score, eligible,
                 json_extract(result,'$.summary') summary, json_extract(result,'$.sources') sources,
-                json_extract(spec,'$.heads') heads, json_extract(spec,'$.track') track, attempts FROM tasks
+                json_extract(spec,'$.heads') heads, json_extract(spec,'$.track') track,
+                json_extract(spec,'$.line_id') line_id, attempts FROM tasks
                 WHERE state IN ('done','negative') AND instr(lower(report||spec||result),lower(?))>0
                 ORDER BY eligible DESC, score DESC, id LIMIT ?""",
                 (text, limit),
